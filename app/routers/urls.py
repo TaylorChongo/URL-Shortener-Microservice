@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.exc import IntegrityError
 
 from app.dependencies import get_current_user, get_shortener_service, get_tag_repository, get_url_repository
-from app.models import Click, User
+from app.models import User
 from app.repositories import TagRepository, URLRepository, clean_tag_names
 from app.routers.helpers import (
     API_PREFIX,
@@ -11,27 +11,11 @@ from app.routers.helpers import (
     NOT_LOGGED_IN,
     TIER_LIMIT,
     get_own_url_or_404,
-    hide_ip,
     raise_already_shortened,
     raise_conflict_from_database,
     to_url_response,
 )
-from app.schemas import (
-    CityCount,
-    CountryCount,
-    DayClicks,
-    ErrorResponse,
-    IPAddressCount,
-    ReferrerCount,
-    ShortenRequest,
-    StatsResponse,
-    TagCount,
-    TopURL,
-    URLResponse,
-    URLUpdate,
-    UserAgentCount,
-    ValidationErrorResponse,
-)
+from app.schemas import ErrorResponse, ShortenRequest, URLResponse, URLUpdate, ValidationErrorResponse
 from app.services import (
     AliasTakenError,
     DuplicateURLError,
@@ -42,9 +26,6 @@ from app.services import (
     check_can_use_alias,
     is_live,
 )
-
-# how many rows each "clicks per ..." statistics list shows
-TOP = 10
 
 # ---------- /api/v1/urls ----------
 
@@ -114,70 +95,6 @@ def list_urls(
         tag_name = tag.strip().lower()
     page = urls.list_for_user(user_id=current_user.id, limit=limit, offset=offset, tag=tag_name)
     return [to_url_response(url) for url in page]
-
-
-def visitor_lists(urls: URLRepository, user_id: int | None = None, url_id: int | None = None) -> dict:
-    # The 5 "top 10 visitors by ..." lists, for all of a user's links (user_id) or for one link (url_id)
-    return {
-        "clicks_per_ip_address": [
-            IPAddressCount(ip_address=hide_ip(row.value), clicks=row.clicks)
-            for row in urls.clicks_grouped_by(user_id, Click.ip_address, limit=TOP, url_id=url_id)
-        ],
-        "clicks_per_user_agent": [
-            UserAgentCount(user_agent=row.value or "Unknown", clicks=row.clicks)
-            for row in urls.clicks_grouped_by(user_id, Click.user_agent, limit=TOP, url_id=url_id)
-        ],
-        "clicks_per_country": [
-            CountryCount(country=row.value or "Unknown", clicks=row.clicks)
-            for row in urls.clicks_grouped_by(user_id, Click.country, limit=TOP, url_id=url_id)
-        ],
-        "clicks_per_city": [
-            CityCount(city=row.city or "Unknown", country=row.country or "Unknown", clicks=row.clicks)
-            for row in urls.clicks_per_city(user_id, limit=TOP, url_id=url_id)
-        ],
-        "clicks_per_referrer": [
-            ReferrerCount(referrer=row.value or "Direct", clicks=row.clicks)
-            for row in urls.clicks_grouped_by(user_id, Click.referrer, limit=TOP, url_id=url_id)
-        ],
-    }
-
-
-# /stats must be declared before /{short_code}, or "stats" would be read as a short code
-@urls_router.get(
-    "/stats",
-    response_model=StatsResponse,
-    summary="Statistics about your URLs",
-    description=(
-        "Login required. Totals across all your links: how many links and clicks you have, "
-        "your 5 most clicked links, clicks per day for the last 7 days and how many links use each tag. "
-        "Premium and admin accounts also get the top 10 visitors' IP addresses (partly hidden), "
-        "user agents, countries, cities and referrers; for free accounts these are null."
-    ),
-    responses={**NOT_LOGGED_IN},
-)
-def get_stats(
-    current_user: User = Depends(get_current_user),
-    urls: URLRepository = Depends(get_url_repository),
-) -> StatsResponse:
-    user_id = current_user.id
-    detailed = current_user.tier != "free"
-
-    details = {}
-    if detailed:
-        details = visitor_lists(urls, user_id=user_id)
-
-    return StatsResponse(
-        total_urls=urls.count_urls(user_id),
-        total_clicks=urls.count_clicks(user_id),
-        top_urls=[
-            TopURL(short_code=row.short_code, original_url=row.original_url, clicks=row.clicks)
-            for row in urls.top_urls(user_id, limit=5)
-        ],
-        clicks_last_7_days=[DayClicks(day=row.day, clicks=row.clicks) for row in urls.clicks_per_day(user_id, days=7)],
-        urls_per_tag=[TagCount(tag=row.name, urls=row.urls) for row in urls.urls_per_tag(user_id)],
-        detailed_analytics=detailed,
-        **details,
-    )
 
 
 @urls_router.get(

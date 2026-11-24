@@ -1,70 +1,14 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
 
-from app.dependencies import (
-    get_shortener_service,
-    get_url_repository,
-    get_user_repository,
-    require_admin,
-    require_premium,
-)
+from app.dependencies import get_shortener_service, get_user_repository, require_admin
 from app.models import User
-from app.repositories import URLRepository, UserRepository
-from app.routers.helpers import API_PREFIX, NOT_FOUND, NOT_LOGGED_IN, get_own_url_or_404, visitor_ip
-from app.routers.urls import visitor_lists  # moves to routers/stats.py in the next step
-from app.schemas import AdminUserUpdate, DayClicks, ErrorResponse, LinkAnalyticsResponse, UserRead
+from app.repositories import UserRepository
+from app.routers.helpers import API_PREFIX, NOT_LOGGED_IN, visitor_ip
+from app.schemas import AdminUserUpdate, ErrorResponse, UserRead
 from app.services import UrlShortenerService
-
-# ---------- /api/v1/analytics (premium and admin only) ----------
-
-analytics_router = APIRouter(prefix=f"{API_PREFIX}/analytics", tags=["analytics"])
-
-
-@analytics_router.get(
-    "/{short_code}",
-    response_model=LinkAnalyticsResponse,
-    summary="Detailed analytics for one of your links (Premium)",
-    description=(
-        "Premium and admin accounts only. Use the link's short code (or alias). Visits per day "
-        "(oldest first, days with no visits included as 0) and the top 10 countries, cities, "
-        "referrers, user agents and IP addresses (partly hidden). "
-        "Locally, country and city are 'Unknown': Docker's private address has no location."
-    ),
-    responses={
-        **NOT_LOGGED_IN,
-        403: {"model": ErrorResponse, "description": "Detailed analytics are a Premium feature"},
-        **NOT_FOUND,
-    },
-)
-def link_analytics(
-    short_code: str,
-    days: int = Query(default=30, ge=1, le=365, description="How many days of visits per day to show"),
-    current_user: User = Depends(require_premium),
-    urls: URLRepository = Depends(get_url_repository),
-) -> LinkAnalyticsResponse:
-    url = get_own_url_or_404(urls, current_user, short_code)
-
-    # one entry for every day of the period, so a chart has no gaps
-    counts_by_day = {}
-    for row in urls.clicks_per_day(None, days=days, url_id=url.id):
-        counts_by_day[row.day] = row.clicks
-    today = datetime.now(timezone.utc).date()
-    clicks_per_day = []
-    for days_ago in range(days - 1, -1, -1):
-        day = today - timedelta(days=days_ago)
-        clicks_per_day.append(DayClicks(day=day, clicks=counts_by_day.get(day, 0)))
-
-    return LinkAnalyticsResponse(
-        short_code=url.short_code,
-        original_url=url.original_url,
-        total_clicks=url.click_count,
-        days=days,
-        clicks_per_day=clicks_per_day,
-        **visitor_lists(urls, url_id=url.id),
-    )
-
 
 # ---------- /api/v1/admin (admins only) ----------
 # Every route in this router goes through require_admin first: not an admin -> 403.

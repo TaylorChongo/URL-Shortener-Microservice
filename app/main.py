@@ -17,7 +17,8 @@ from app.middleware import log_requests
 from app.rate_limit import limiter
 from app.routers.auth import auth_router
 from app.routers.urls import urls_router
-from app.routes import admin_router, analytics_router, redirect_router
+from app.routers.stats import analytics_router, stats_router
+from app.routes import admin_router, redirect_router
 
 
 def create_app() -> FastAPI:
@@ -45,6 +46,8 @@ def create_app() -> FastAPI:
         return {"status": "ok", "env": APP_ENV}
 
     app.include_router(auth_router)
+    # stats_router before urls_router: "/urls/stats" must be checked before "/urls/{short_code}"
+    app.include_router(stats_router)
     app.include_router(urls_router)
     app.include_router(analytics_router)
     app.include_router(admin_router)
