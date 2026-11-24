@@ -15,7 +15,8 @@ from app.errors import (
 )
 from app.middleware import log_requests
 from app.rate_limit import limiter
-from app.routes import admin_router, analytics_router, auth_router, redirect_router, urls_router
+from app.routers.auth import auth_router
+from app.routes import admin_router, analytics_router, redirect_router, urls_router
 
 
 def create_app() -> FastAPI:

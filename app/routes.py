@@ -1,12 +1,9 @@
-import ipaddress
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
-from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.exc import IntegrityError
 
-from app.config import ACCESS_TOKEN_MINUTES, BASE_URL, LOGIN_RATE_LIMIT
 from app.dependencies import (
     get_current_user,
     get_shortener_service,
@@ -16,11 +13,22 @@ from app.dependencies import (
     require_admin,
     require_premium,
 )
-from app.models import URL, Click, User
-from app.rate_limit import limiter
+from app.models import Click, User
 from app.repositories import TagRepository, URLRepository, UserRepository, clean_tag_names
+from app.routers.helpers import (
+    API_PREFIX,
+    CONFLICT,
+    NOT_FOUND,
+    NOT_LOGGED_IN,
+    TIER_LIMIT,
+    get_own_url_or_404,
+    hide_ip,
+    raise_already_shortened,
+    raise_conflict_from_database,
+    to_url_response,
+    visitor_ip,
+)
 from app.schemas import (
-    AccessTokenResponse,
     AdminUserUpdate,
     CityCount,
     CountryCount,
@@ -29,26 +37,15 @@ from app.schemas import (
     IPAddressCount,
     LinkAnalyticsResponse,
     ReferrerCount,
-    RefreshRequest,
     ShortenRequest,
     StatsResponse,
     TagCount,
-    TokenResponse,
     TopURL,
     URLResponse,
     URLUpdate,
     UserAgentCount,
-    UserCreate,
     UserRead,
     ValidationErrorResponse,
-)
-from app.security import (
-    InvalidTokenError,
-    create_access_token,
-    create_refresh_token,
-    hash_password,
-    read_token,
-    verify_password,
 )
 from app.services import (
     AliasTakenError,
@@ -61,194 +58,8 @@ from app.services import (
     is_live,
 )
 
-API_PREFIX = "/api/v1"
-
 # how many rows each "clicks per ..." statistics list shows
 TOP = 10
-
-NOT_LOGGED_IN = {401: {"model": ErrorResponse, "description": "You are not logged in"}}
-NOT_FOUND = {404: {"model": ErrorResponse, "description": "No link with this short code belongs to you"}}
-CONFLICT = {409: {"model": ErrorResponse, "description": "This custom alias is already used, or you already shortened this URL"}}
-TIER_LIMIT = {403: {"model": ErrorResponse, "description": "Free accounts: at most 10 active links, and no custom alias"}}
-
-
-# ---------- helpers ----------
-
-def short_link(code: str) -> str:
-    # short links live at the root of the site: http://127.0.0.1:8000/aB3xY9
-    return f"{BASE_URL}/{code}"
-
-
-def to_url_response(url: URL) -> URLResponse:
-    alias_url = None
-    if url.custom_alias is not None:
-        alias_url = short_link(url.custom_alias)
-
-    return URLResponse(
-        id=url.id,
-        short_code=url.short_code,
-        short_url=short_link(url.short_code),
-        original_url=url.original_url,
-        custom_alias=url.custom_alias,
-        alias_url=alias_url,
-        title=url.title,
-        description=url.description,
-        favicon=url.favicon,
-        tags=[tag.name for tag in url.tags],
-        click_count=url.click_count,
-        is_active=url.is_active,
-        expires_at=url.expires_at,
-        created_at=url.created_at,
-    )
-
-
-def raise_already_shortened(existing: URL) -> None:
-    raise HTTPException(
-        status_code=status.HTTP_409_CONFLICT,
-        detail=f"You already shortened this URL: {short_link(existing.short_code)}",
-    )
-
-
-def raise_conflict_from_database(error: IntegrityError) -> None:
-    # the error text names the database rule that refused the save
-    if "uq_urls_user_id_original_url" in str(error.orig):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="You already shortened this URL")
-    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This custom alias is already used")
-
-
-def hide_ip(ip_address) -> str:
-    # The full IP stays in the database; stats only show part of it, to protect the visitor.
-    # IPv4: 196.216.180.1 -> 196.216.180.xxx    IPv6: keep the first 4 groups only
-    ip = ipaddress.ip_address(str(ip_address))
-    if ip.version == 4:
-        parts = str(ip).split(".")
-        return ".".join(parts[:3]) + ".xxx"
-    groups = ip.exploded.split(":")
-    return ":".join(groups[:4]) + ":xxxx:xxxx:xxxx:xxxx"
-
-
-def visitor_ip(request: Request) -> str:
-    # the clicks.ip_address column only accepts real IP addresses,
-    # so anything else (missing, or a name like "testclient") is saved as 0.0.0.0
-    if request.client is None:
-        return "0.0.0.0"
-    try:
-        ipaddress.ip_address(request.client.host)
-    except ValueError:
-        return "0.0.0.0"
-    return request.client.host
-
-
-def get_own_url_or_404(urls: URLRepository, user: User, short_code: str) -> URL:
-    # Admins may reach any user's link. Everyone else only finds their own:
-    # someone else's link looks exactly like a link that does not exist (404).
-    if user.tier == "admin":
-        url = urls.get_by_code(short_code)
-    else:
-        url = urls.get_for_user(user_id=user.id, code=short_code)
-    if url is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="URL not found")
-    return url
-
-
-# ---------- /api/v1/auth ----------
-
-auth_router = APIRouter(prefix=f"{API_PREFIX}/auth", tags=["auth"])
-
-
-@auth_router.post(
-    "/register",
-    response_model=UserRead,
-    status_code=status.HTTP_201_CREATED,
-    summary="Create a new account",
-    description="Send an email and a password (8 to 72 characters). The password is stored hashed, never as plain text.",
-    responses={
-        409: {"model": ErrorResponse, "description": "This email is already registered"},
-        422: {"model": ValidationErrorResponse, "description": "The email or password is not valid"},
-    },
-)
-def register(
-    body: UserCreate,
-    users: UserRepository = Depends(get_user_repository),
-) -> UserRead:
-    email = body.email.lower()
-
-    if users.get_by_email(email) is not None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered")
-
-    try:
-        user = users.create(email=email, hashed_password=hash_password(body.password))
-    except IntegrityError:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered")
-
-    return user
-
-
-@auth_router.post(
-    "/login",
-    response_model=TokenResponse,
-    summary="Log in and receive an access token and a refresh token",
-    description=(
-        "Send your email (in the 'username' field, as the OAuth2 standard names it) and your password "
-        "as form data. You get an access token (valid 30 minutes) to send with every request, and a "
-        "refresh token (valid 7 days) to get new access tokens. In Swagger, use the 'Authorize' button: "
-        "it logs in through this endpoint and keeps the token for you. "
-        "At most 5 attempts per minute from the same address (then 429)."
-    ),
-    responses={
-        401: {"model": ErrorResponse, "description": "The email or password is incorrect"},
-        403: {"model": ErrorResponse, "description": "The account is disabled"},
-        429: {"model": ErrorResponse, "description": "Too many login attempts: wait a minute"},
-    },
-)
-@limiter.limit(LOGIN_RATE_LIMIT)  # counts every attempt, right or wrong, per visitor address
-def login(
-    request: Request,  # slowapi reads the visitor's address from it
-    form: OAuth2PasswordRequestForm = Depends(),
-    users: UserRepository = Depends(get_user_repository),
-) -> TokenResponse:
-    user = users.get_by_email(form.username.lower())
-
-    # same message for "unknown email" and "wrong password", so nobody can find out who has an account
-    if user is None or not verify_password(form.password, user.hashed_password):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
-    if not user.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account is disabled")
-
-    return TokenResponse(
-        access_token=create_access_token(user.id),
-        refresh_token=create_refresh_token(user.id),
-        expires_in=ACCESS_TOKEN_MINUTES * 60,
-    )
-
-
-@auth_router.post(
-    "/refresh",
-    response_model=AccessTokenResponse,
-    summary="Get a new access token",
-    description="Send the refresh token you got at login. You get a new access token, without typing your password again.",
-    responses={
-        401: {"model": ErrorResponse, "description": "The refresh token is invalid or has expired: log in again"},
-        403: {"model": ErrorResponse, "description": "The account is disabled"},
-    },
-)
-def refresh(
-    body: RefreshRequest,
-    users: UserRepository = Depends(get_user_repository),
-) -> AccessTokenResponse:
-    try:
-        user_id = read_token(body.refresh_token, expected_type="refresh")
-    except InvalidTokenError as error:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(error))
-
-    user = users.get_by_id(user_id)
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    if not user.is_active:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account is disabled")
-
-    return AccessTokenResponse(access_token=create_access_token(user.id), expires_in=ACCESS_TOKEN_MINUTES * 60)
-
 
 # ---------- /api/v1/urls ----------
 
