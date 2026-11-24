@@ -15,10 +15,11 @@ from app.errors import (
 )
 from app.middleware import log_requests
 from app.rate_limit import limiter
+from app.routers.admin import admin_router
 from app.routers.auth import auth_router
-from app.routers.urls import urls_router
+from app.routers.redirect import redirect_router
 from app.routers.stats import analytics_router, stats_router
-from app.routes import admin_router, redirect_router
+from app.routers.urls import urls_router
 
 
 def create_app() -> FastAPI:
