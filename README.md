@@ -61,7 +61,7 @@ The labs are written for Flask (module 5) and Django REST Framework (modules 6�
 | Lab requirement | This project (FastAPI) | Where |
 |---|---|---|
 | Application factory | `create_app()` | [app/main.py](app/main.py) |
-| Blueprints / DRF routers | `APIRouter` groups under `/api/v1`: `auth`, `urls`, `analytics`, `admin`, plus the root redirect | [app/routes.py](app/routes.py) |
+| Blueprints / DRF routers | `APIRouter` groups under `/api/v1`: `auth`, `urls`, `analytics`, `admin`, plus the root redirect, one file per topic | [app/routers/](app/routers/) |
 | Dependency injection | FastAPI's built-in `Depends()` | [app/dependencies.py](app/dependencies.py) |
 | Swagger (Flask-RESTX / drf-spectacular) | FastAPI's built-in OpenAPI + Swagger UI at `/docs` | automatic |
 | Serializers / Marshmallow | Pydantic models | [app/schemas.py](app/schemas.py) |
@@ -72,7 +72,7 @@ The labs are written for Flask (module 5) and Django REST Framework (modules 6�
 | Field `choices` / `PositiveIntegerField` | `CHECK` constraints enforced by PostgreSQL | [app/models.py](app/models.py) |
 | `GenericIPAddressField` | PostgreSQL's native `INET` type | [app/models.py](app/models.py) |
 | `djangorestframework-simplejwt` | PyJWT + FastAPI's `OAuth2PasswordBearer` / `OAuth2PasswordRequestForm` | [app/security.py](app/security.py), [app/dependencies.py](app/dependencies.py) |
-| DRF permission `IsOwnerOrReadOnly` | The owner filter inside every link query (other users' links are 404) | [app/routes.py](app/routes.py) `get_own_url_or_404` |
+| DRF permission `IsOwnerOrReadOnly` | The owner filter inside every link query (other users' links are 404) | [app/routers/helpers.py](app/routers/helpers.py) `get_own_url_or_404` |
 | DRF permission classes (roles) | Dependencies `require_premium`, `require_admin` | [app/dependencies.py](app/dependencies.py) |
 | DRF throttling | slowapi `@limiter.limit("5/minute")` | [app/rate_limit.py](app/rate_limit.py) |
 | Django management command | `python -m app.manage set-tier ...` | [app/manage.py](app/manage.py) |
@@ -151,7 +151,7 @@ flowchart LR
 | Layer | File | Responsibility |
 |---|---|---|
 | App factory | `main.py` | Builds the app and plugs in routers, middleware, error handlers and the rate limiter |
-| Routes | `routes.py` | HTTP only: read the request, call a repository or service, return the response |
+| Routes | `routers/` | HTTP only: read the request, call a repository or service, return the response. One file per topic (auth, urls, stats, admin, redirect) |
 | Schemas | `schemas.py` | The shape of requests, responses and errors, plus the URL safety checks |
 | Service | `services.py` | Business logic: unique codes, alias and duplicate checks, **tier limits**, recording visits |
 | Security | `security.py` | Password hashing, creating and reading JWT tokens |
@@ -465,7 +465,13 @@ url-shortener-microservice/
 │   ├── schemas.py          # Pydantic models, SafeHttpUrl (URL checks)
 │   ├── dependencies.py     # repositories, get_current_user (JWT), require_premium, require_admin
 │   ├── rate_limit.py       # slowapi limiter
-│   ├── routes.py           # /api/v1/{auth,urls,analytics,admin} and the /{short_code} redirect
+│   ├── routers/            # every endpoint, one file per topic
+│   │   ├── auth.py         # /api/v1/auth: register, login (rate limited), refresh
+│   │   ├── urls.py         # /api/v1/urls: create, list (?tag=), get, update, delete
+│   │   ├── stats.py        # /api/v1/urls/stats and /api/v1/analytics (premium)
+│   │   ├── admin.py        # /api/v1/admin: list users, change tier / switch off
+│   │   ├── redirect.py     # /{short_code}: the public redirect
+│   │   └── helpers.py      # shared helpers: short_link, get_own_url_or_404, hide_ip ...
 │   ├── manage.py           # python -m app.manage set-tier <email> <tier>
 │   ├── errors.py           # global exception handlers (incl. 429)
 │   └── middleware.py       # request logging middleware
@@ -483,6 +489,33 @@ url-shortener-microservice/
 ├── .env.example            # template for .env
 └── requirements.txt
 ```
+
+### Where to find things
+
+| Topic | File |
+|---|---|
+| Register, login, refresh | [app/routers/auth.py](app/routers/auth.py) |
+| Making and reading JWT tokens, password hashing | [app/security.py](app/security.py) |
+| "Login required" (`get_current_user`), premium and admin guards | [app/dependencies.py](app/dependencies.py) |
+| Login rate limit | [app/rate_limit.py](app/rate_limit.py) (the limiter), `@limiter.limit` in [app/routers/auth.py](app/routers/auth.py), the limit in [app/config.py](app/config.py) |
+| Create, list, get, update, delete links | [app/routers/urls.py](app/routers/urls.py) |
+| Tag search (`?tag=`) | [app/routers/urls.py](app/routers/urls.py) `list_urls`, query in [app/repositories.py](app/repositories.py) `list_for_user` |
+| Free tier limits (10 active links, no custom alias) | [app/services.py](app/services.py) `check_can_add_active_link`, `check_can_use_alias` |
+| Short codes, duplicate check, recording a visit | [app/services.py](app/services.py) `UrlShortenerService` |
+| Unsafe URL checks | [app/schemas.py](app/schemas.py) `SafeHttpUrl` |
+| Stats and premium analytics | [app/routers/stats.py](app/routers/stats.py) |
+| Admin endpoints | [app/routers/admin.py](app/routers/admin.py) |
+| `set-tier` command | [app/manage.py](app/manage.py) |
+| Redirect from a short link | [app/routers/redirect.py](app/routers/redirect.py) |
+| Only seeing your own links (404 for others) | [app/routers/helpers.py](app/routers/helpers.py) `get_own_url_or_404` |
+| Hiding visitor IPs in stats | [app/routers/helpers.py](app/routers/helpers.py) `hide_ip` |
+| Country and city of a visit | [app/geoip.py](app/geoip.py) |
+| Every database query | [app/repositories.py](app/repositories.py) |
+| Tables, columns, indexes | [app/models.py](app/models.py), migrations in [alembic/versions/](alembic/versions/) |
+| Error format, 429 answer | [app/errors.py](app/errors.py) |
+| Request logs | [app/middleware.py](app/middleware.py) |
+| Settings (environment variables) | [app/config.py](app/config.py), [.env.example](.env.example) |
+| Router order (stats before urls, redirect last) | [app/main.py](app/main.py) |
 
 ---
 
