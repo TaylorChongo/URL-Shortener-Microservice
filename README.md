@@ -227,7 +227,7 @@ How someone becomes premium or admin (there is no payment system in this project
 ```bash
 docker compose exec api python -m app.manage set-tier ama@mail.com admin     # terminal: creates the first admin
 ```
-Then an admin can change other users with `PATCH /api/v1/admin/users/{user_id}` `{"tier": "premium"}`. An admin can't demote or disable their **own** account, so the system always keeps an admin.
+Then an admin can change other users with `PATCH /api/v1/admin/users/{user_id}` `{"tier": "premium"}`. An admin can't demote or disable their **own** account, and the **last active admin** can never be demoted or disabled. That last check locks the admin rows first (`SELECT ... FOR UPDATE`), so two admins demoting each other at the same moment can't leave the system without an admin: the second request waits, counts again and gets 400.
 
 ### Rate limiting
 

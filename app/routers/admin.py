@@ -34,10 +34,14 @@ def list_users(
     summary="Change a user's tier or switch their account on/off (admins only)",
     description=(
         "Send tier (free, premium or admin) and/or is_active. is_premium follows the tier automatically. "
-        "An admin cannot demote or disable their own account, so the system always keeps an admin."
+        "An admin cannot demote or disable their own account, and the last active admin can never be "
+        "demoted or disabled, so the system always keeps an admin."
     ),
     responses={
-        400: {"model": ErrorResponse, "description": "Nothing to change, or you tried to demote/disable yourself"},
+        400: {
+            "model": ErrorResponse,
+            "description": "Nothing to change, you tried to demote/disable yourself, or this is the last active admin",
+        },
         **NOT_LOGGED_IN,
         **ADMINS_ONLY,
         404: {"model": ErrorResponse, "description": "No user with this id"},
@@ -72,5 +76,15 @@ def update_user(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="You cannot change your own tier or disable your own account",
         )
+
+    # Does this change take admin rights away? (demoted to free/premium, or switched off)
+    is_admin_now = user.tier == "admin" and user.is_active
+    is_admin_after = changes.get("tier", user.tier) == "admin" and changes.get("is_active", user.is_active)
+    if is_admin_now and not is_admin_after:
+        if users.lock_and_count_active_admins() <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This is the last active admin: the system must keep at least one",
+            )
 
     return users.update(user, changes)

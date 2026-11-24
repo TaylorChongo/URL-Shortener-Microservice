@@ -26,6 +26,14 @@ class UserRepository:
         statement = select(User).order_by(User.id).limit(limit).offset(offset)
         return list(self.db.scalars(statement))
 
+    def lock_and_count_active_admins(self) -> int:
+        # FOR UPDATE locks the active admin rows until this transaction is saved (commit).
+        # A second admin change at the same moment must wait here, then counts again
+        # and sees the new number, so two admins can't remove each other at once.
+        statement = select(User).where(User.tier == "admin", User.is_active.is_(True)).with_for_update()
+        admins = self.db.scalars(statement).all()
+        return len(admins)
+
     def update(self, user: User, changes: dict) -> User:
         # changes only holds the fields to change, e.g. {"tier": "premium"} or {"is_active": False}
         if "tier" in changes:
