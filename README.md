@@ -718,7 +718,27 @@ A link looks like:
 }
 ```
 
-Stats look like this (lists shortened). For free accounts, `detailed_analytics` is `false` and the five `clicks_per_...` lists are `null`:
+#### What `/stats` shows per tier
+
+Everyone gets the **totals**. Premium and admin accounts also get **who the visitors are**. The figures cover **all of your links together**; for one link in detail, premium accounts use [`/api/v1/analytics/{short_code}`](#analytics-apiv1analytics-premium).
+
+| Field | What it is | Free | Premium / Admin |
+|---|---|---|---|
+| `total_urls` | how many links you have | ✅ | ✅ |
+| `total_clicks` | all clicks on all your links | ✅ | ✅ |
+| `top_urls` | your 5 most clicked links | ✅ | ✅ |
+| `clicks_last_7_days` | clicks per day, last 7 days | ✅ | ✅ |
+| `urls_per_tag` | how many links use each tag | ✅ | ✅ |
+| `detailed_analytics` | tells whether the lists below are filled | `false` | `true` |
+| `clicks_per_ip_address` | top 10 visitor IPs (partly hidden) | `null` | ✅ |
+| `clicks_per_user_agent` | top 10 browsers / devices | `null` | ✅ |
+| `clicks_per_country` | top 10 countries | `null` | ✅ |
+| `clicks_per_city` | top 10 cities | `null` | ✅ |
+| `clicks_per_referrer` | top 10 websites visitors came from | `null` | ✅ |
+
+`/stats` is a basic feature with premium extras, so a free account gets a smaller answer (**200**). `/analytics` is premium as a whole, so a free account gets **403**.
+
+A premium answer looks like this (lists shortened):
 ```json
 {
   "total_urls": 2,
