@@ -12,6 +12,10 @@ services:
       WEB_CONCURRENCY: 4
     restart: unless-stopped
 
+  redis:
+    ports: !reset []
+    restart: unless-stopped
+
   db:
     ports: !reset []
     restart: unless-stopped

@@ -8,6 +8,7 @@ services:
       - .env
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+      REDIS_URL: redis://redis:6379/0   # "redis" = the service name below
       WATCHFILES_FORCE_POLLING: "true"
     volumes:
       - ./app:/app/app
@@ -17,6 +18,18 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:8-alpine #official redis 8 in a small image
+    ports:
+      - "6380:6379" #laptop ---> redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]  # healthy when redis answers "PONG"
+      interval: 5s
+      timeout: 3s
+      retries: 5
 
   db:
     image: postgres:18-alpine #official postgres 18 in a small image
