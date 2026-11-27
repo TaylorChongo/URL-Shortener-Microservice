@@ -103,8 +103,9 @@ class UrlShortenerService:
     def find(self, code: str) -> URL | None:
         return self.urls.get_by_code(code)
 
-    def record_visit(self, url: URL, ip_address: str, user_agent: str, referrer: str | None) -> None:
+    def record_visit(self, url_id: int, ip_address: str, user_agent: str, referrer: str | None) -> None:
+        # only the link's id is needed, so a visit from the cache can be recorded without loading the link
         country, city = find_location(ip_address)
         self.urls.add_click(
-            url, ip_address=ip_address, user_agent=user_agent, referrer=referrer, country=country, city=city
+            url_id, ip_address=ip_address, user_agent=user_agent, referrer=referrer, country=country, city=city
         )

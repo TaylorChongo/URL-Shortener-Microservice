@@ -22,14 +22,15 @@ GET  /api/v1/analytics/aB3xY9   (premium)                                       
 2. [Why FastAPI instead of Flask / Django](#why-fastapi-instead-of-flask--django)
 3. [Architecture](#architecture)
 4. [Security and access control (module 7)](#security-and-access-control-module-7)
-5. [Database and ORM](#database-and-orm)
-6. [Project structure](#project-structure)
-7. [Configuration](#configuration)
-8. [Running the project](#running-the-project)
-9. [API reference](#api-reference)
-10. [Demo walkthrough](#demo-walkthrough)
-11. [Design decisions](#design-decisions)
-12. [Known limitations](#known-limitations)
+5. [Redis and caching (module 8)](#redis-and-caching-module-8)
+6. [Database and ORM](#database-and-orm)
+7. [Project structure](#project-structure)
+8. [Configuration](#configuration)
+9. [Running the project](#running-the-project)
+10. [API reference](#api-reference)
+11. [Demo walkthrough](#demo-walkthrough)
+12. [Design decisions](#design-decisions)
+13. [Known limitations](#known-limitations)
 
 ---
 
@@ -256,6 +257,31 @@ Every long URL, on create and on update, goes through `SafeHttpUrl` ([app/schema
 | Private and special IPs | `192.168.1.1`, `10.0.0.5`, `[::1]`, `169.254.169.254` | prevents using our server to reach internal machines (SSRF), which matters once module 9 fetches pages |
 
 Disguised addresses such as `http://2130706433/` or `http://0x7f.0.0.1/` are normalised by the URL parser to `127.0.0.1` before the check, so they're refused too.
+
+---
+
+## Redis and caching (module 8)
+
+Redis runs as its own container (`redis` in [docker-compose.yml](docker-compose.yml)) and is used by [app/redis_client.py](app/redis_client.py). It keeps every change on disk (`--appendonly yes`, volume `redis-data`), so its data survives a restart.
+
+| Key | Value | Lives for | Used by |
+|---|---|---|---|
+| `url:<code>` | `{"id": 7, "original_url": "https://..."}` | at most `REDIRECT_CACHE_SECONDS` (1 hour), never past the link's `expires_at` | the redirect cache |
+| `revoked:<jti>` | `1` | until the token would expire | logout (see JWT authentication) |
+
+### Redirect cache (cache-aside)
+
+[app/routers/redirect.py](app/routers/redirect.py), helpers in [app/redirect_cache.py](app/redirect_cache.py):
+
+1. Look for `url:<code>` in Redis. **Hit** → redirect straight away (no link lookup in Postgres).
+2. **Miss** → load the link from Postgres and run the usual checks (404, 410 switched off, 410 expired).
+3. The link works → save it as `url:<code>` and redirect.
+
+Only **working** links are cached, so a hit never needs the checks again:
+- **Edit, switch off or delete:** `URLRepository.update` and `delete` ([app/repositories.py](app/repositories.py)) remove `url:<short_code>` and `url:<custom_alias>` (the alias from **before** the change) right after the commit. Every change goes through these two methods, so no endpoint can forget it.
+- **Expiry:** the TTL is never longer than the time left until `expires_at`, so Redis forgets the link the moment it stops working.
+
+**Fail open:** if Redis is down, the redirect just uses Postgres (and logs a warning). The cache only makes things faster, so this is safe. Token checks do the opposite (fail closed, 503), because they protect accounts.
 
 ---
 
@@ -509,6 +535,7 @@ url-shortener-microservice/
 | Admin endpoints | [app/routers/admin.py](app/routers/admin.py) |
 | `set-tier` command | [app/manage.py](app/manage.py) |
 | Redirect from a short link | [app/routers/redirect.py](app/routers/redirect.py) |
+| Redirect cache (read, save, forget) | [app/redirect_cache.py](app/redirect_cache.py); forgotten in [app/repositories.py](app/repositories.py) `URLRepository.update` / `delete` |
 | Only seeing your own links (404 for others) | [app/routers/helpers.py](app/routers/helpers.py) `get_own_url_or_404` |
 | Hiding visitor IPs in stats | [app/routers/helpers.py](app/routers/helpers.py) `hide_ip` |
 | Country and city of a visit | [app/geoip.py](app/geoip.py) |
@@ -536,6 +563,8 @@ All settings come from environment variables. Locally they are read from a `.env
 | `POSTGRES_PASSWORD` | `change-me` | Its password |
 | `POSTGRES_DB` | `shortener` | Database created on first start |
 | `DATABASE_URL` | `postgresql+psycopg://shortener:change-me@127.0.0.1:5433/shortener` | Used by **local** tools (Alembic, scripts). Docker Compose builds its own URL for the API (`@db:5432`). Required: the app refuses to start without it. |
+| `REDIS_URL` | `redis://127.0.0.1:6380/0` | Used by **local** tools. Docker Compose sets `redis://redis:6379/0` for the API |
+| `REDIRECT_CACHE_SECONDS` | `3600` | Longest time a short link stays in the redirect cache |
 | `JWT_SECRET_KEY` | *(a long random string)* | **Required.** Signs the tokens. Keep it secret; anyone with it could create tokens. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(64))"`. Changing it logs everyone out. |
 | `ACCESS_TOKEN_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_DAYS` | `7` | Refresh token lifetime |
@@ -795,7 +824,7 @@ A premium answer looks like this (lists shortened):
 
 | Method and path | Auth | Success | Errors |
 |---|---|---|---|
-| `GET /{short_code}` (short code **or** custom alias) | – | **302** redirect; the visit is recorded and `click_count` goes up by 1 | **404** unknown code · **410** link switched off or expired (no visit recorded) |
+| `GET /{short_code}` (short code **or** custom alias) | – | **302** redirect (from the Redis cache when possible); the visit is recorded and `click_count` goes up by 1 | **404** unknown code · **410** link switched off or expired (no visit recorded) |
 
 Test redirects in the **browser's address bar**: Swagger's *Try it out* can't follow a redirect to another website ("Failed to fetch"), but the visit is still recorded.
 
@@ -879,6 +908,9 @@ docker compose exec api python -m app.manage set-tier boss@mail.com admin
 Click **Authorize** → `ama@mail.com` / `secret123`. Or call **POST /api/v1/auth/login** and **show** the `access_token`, `refresh_token` and `expires_in: 1800`. Paste this test account's access token into [jwt.io](https://jwt.io) to show its content: only `sub`, `type`, `iat` and `exp`, no password. (Only do this with test tokens: a real token pasted into a website could be reused until it expires.)
 **POST /api/v1/auth/refresh** with the refresh token → a new access token.
 **POST /api/v1/auth/logout** with the refresh token in the body → **204**. Call **GET /api/v1/urls** with the old access token, or **/refresh** with the old refresh token → **401** `Token has been revoked`. Show the blacklist: `docker compose exec redis redis-cli --scan --pattern 'revoked:*'`.
+
+### 2b. Redirect cache
+Open a short link twice in the browser, then `docker compose exec redis redis-cli TTL url:<code>` → about `3599` (seconds left). Edit the link with **PATCH** and run the same command → `-2` (the key is gone); the next visit goes to the new URL.
 
 ### 3. Rate limit
 Call **POST /api/v1/auth/login** with a wrong password 6 times in a row → the 6th answers **429** with `Retry-After: 60`.
@@ -995,5 +1027,7 @@ Stage 1 installs the packages into a virtual environment. Stage 2 copies only th
 - **URL spelling:** duplicates are detected on the URL as normalised by Pydantic (for example `https://python.org` and `https://python.org/` are the same), but not across other spellings such as `http://` vs `https://`, `www.` or extra query parameters.
 - **Alias vs short code at the same instant:** aliases are unique among aliases, and codes among codes (unique indexes). An alias matching another link's **short code** is checked by the app, so two requests at exactly the same moment could in theory get past that check.
 - **New tag race:** if two requests create the same **new** tag name at exactly the same moment, the second one can fail on the unique index. PostgreSQL's `INSERT ... ON CONFLICT DO NOTHING` would remove this.
-- **Visits are written synchronously** on each redirect (a click row and a counter update). Module 8 plans to move this to background tasks (Celery).
+- **Visits are written synchronously** on each redirect (a click row and a counter update), even on a cache hit. Module 8 plans to move this to background tasks (Celery).
+- **Slow redirects while Redis is down:** each Redis attempt waits up to its 2-second timeout before falling back to Postgres, so redirects still work but take a few seconds. A circuit breaker (stop trying Redis for a short while after a failure) would remove the wait.
+- **Cache and an edit at the same instant:** a visit that read the old link from Postgres just before an edit was committed can put the old version back in the cache after the edit removed it. It then lives at most `REDIRECT_CACHE_SECONDS`. The same applies if Redis is down when the edit tries to remove the key.
 - **`offset` pagination** gets slower for very deep pages. Keyset pagination (`WHERE id < last_seen_id`) would keep it constant, and the `(user_id, id)` index already supports it.

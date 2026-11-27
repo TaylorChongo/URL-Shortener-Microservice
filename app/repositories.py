@@ -4,6 +4,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session, selectinload
 
 from app.models import URL, Click, Tag, User, url_tags
+from app.redirect_cache import forget_link
 
 
 class UserRepository:
@@ -130,20 +131,25 @@ class URLRepository:
 
     def update(self, url: URL, changes: dict, tags: list[Tag] | None) -> URL:
         # changes only holds the fields the user sent, e.g. {"title": "New", "expires_at": None}
+        old_codes = [url.short_code, url.custom_alias]  # before the change: the alias may be replaced
         for field_name, value in changes.items():
             setattr(url, field_name, value)
         if tags is not None:
             url.tags = tags
         self.db.commit()
+        # after the commit, so the next visit reads the new values from the database
+        forget_link(old_codes)
         return url
 
     def delete(self, url: URL) -> None:
+        old_codes = [url.short_code, url.custom_alias]
         self.db.delete(url)
         self.db.commit()
+        forget_link(old_codes)
 
     def add_click(
         self,
-        url: URL,
+        url_id: int,
         ip_address: str,
         user_agent: str,
         referrer: str | None,
@@ -151,7 +157,7 @@ class URLRepository:
         city: str | None,
     ) -> None:
         click = Click(
-            url_id=url.id,
+            url_id=url_id,
             ip_address=ip_address,
             user_agent=user_agent,
             referrer=referrer,
@@ -160,7 +166,7 @@ class URLRepository:
         )
         self.db.add(click)
         # +1 is done by Postgres ("current value + 1"), so two visits at the same moment are both counted
-        self.db.execute(update(URL).where(URL.id == url.id).values(click_count=URL.click_count + 1))
+        self.db.execute(update(URL).where(URL.id == url_id).values(click_count=URL.click_count + 1))
         # one commit: the visit row and the counter are saved together
         self.db.commit()
 

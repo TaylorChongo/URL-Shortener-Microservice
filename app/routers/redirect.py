@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 
 from app.dependencies import get_shortener_service
+from app.redirect_cache import cache_link, get_cached_link
 from app.routers.helpers import visitor_ip
 from app.schemas import ErrorResponse
 from app.services import UrlShortenerService
@@ -20,7 +21,8 @@ redirect_router = APIRouter(tags=["redirect"])
     status_code=status.HTTP_302_FOUND,
     summary="Redirect to the original URL",
     description=(
-        "Public, no login. Looks up the short code (or custom alias), records the visit and redirects "
+        "Public, no login. Looks up the short code (or custom alias) in the Redis cache first, then in "
+        "the database (and caches it), records the visit and redirects "
         "to the original URL. Open the short link in your browser's address bar to test it: "
         "Swagger's 'Try it out' cannot follow redirects to other websites."
     ),
@@ -35,18 +37,31 @@ def redirect_to_url(
     request: Request,
     service: UrlShortenerService = Depends(get_shortener_service),
 ) -> RedirectResponse:
-    url = service.find(code)
-    if url is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Short URL not found")
-    if not url.is_active:
-        raise HTTPException(status_code=status.HTTP_410_GONE, detail="This short link has been switched off")
-    if url.expires_at is not None and url.expires_at <= datetime.now(timezone.utc):
-        raise HTTPException(status_code=status.HTTP_410_GONE, detail="This short link has expired")
+    # 1. Redis first: only working links are in the cache, so a hit can redirect straight away
+    cached = get_cached_link(code)
+
+    if cached is not None:
+        url_id = cached["id"]
+        original_url = cached["original_url"]
+    else:
+        # 2. Not in the cache: ask the database and do the usual checks
+        url = service.find(code)
+        if url is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Short URL not found")
+        if not url.is_active:
+            raise HTTPException(status_code=status.HTTP_410_GONE, detail="This short link has been switched off")
+        if url.expires_at is not None and url.expires_at <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=status.HTTP_410_GONE, detail="This short link has expired")
+
+        # 3. It works: save it in the cache for the next visits
+        cache_link(code, url)
+        url_id = url.id
+        original_url = url.original_url
 
     service.record_visit(
-        url,
+        url_id,
         ip_address=visitor_ip(request),
         user_agent=request.headers.get("user-agent", ""),
         referrer=request.headers.get("referer"),
     )
-    return RedirectResponse(url=url.original_url, status_code=status.HTTP_302_FOUND)
+    return RedirectResponse(url=original_url, status_code=status.HTTP_302_FOUND)
