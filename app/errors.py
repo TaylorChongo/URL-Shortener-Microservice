@@ -39,6 +39,15 @@ def validation_exception_handler(request: Request, exc: RequestValidationError) 
     )
 
 
+def redis_unavailable_handler(request: Request, exc: Exception) -> JSONResponse:
+    # Redis is down or too slow: not a bug in our code, so 503 (try again later) instead of 500
+    logger.error("Redis is unavailable: %s", exc)
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"status_code": 503, "message": "Service temporarily unavailable, try again shortly"},
+    )
+
+
 def unexpected_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.exception("Unexpected error")
     return JSONResponse(

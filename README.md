@@ -851,6 +851,8 @@ Validation errors (422) also list each problem:
 
 Unexpected errors return `500` with `"Something went wrong on our side"`. The full error is written to the logs, never sent to the client.
 
+If **Redis** can't be reached (down or too slow), the answer is `503` with `"Service temporarily unavailable, try again shortly"`: the service is fine, a part it needs is missing for now ([app/errors.py](app/errors.py) `redis_unavailable_handler`).
+
 ### Request logs
 
 Every request is logged by the middleware in [app/middleware.py](app/middleware.py):
@@ -983,7 +985,7 @@ Stage 1 installs the packages into a virtual environment. Stage 2 copies only th
 ## Known limitations
 
 - **Logout cancels only the tokens it is given:** tokens from another login (another device) keep working until they expire. There is no "log out everywhere" yet (it could use a per-user token version).
-- **Token checks need Redis:** if Redis is down, the blacklist can't be read, so requests that need a token fail instead of letting a logged-out token through. `/health` then shows `"redis": "error"`.
+- **Token checks need Redis:** if Redis is down, the blacklist can't be read, so requests that need a token answer **503** instead of letting a logged-out token through ("fail closed"). `/health` then shows `"redis": "error"`. Redis saves every change to disk (`--appendonly yes` and the `redis-data` volume), so the blacklist survives a restart or a recreated container.
 - **Rate limit counts per worker:** slowapi keeps counts in each process's memory, so with 4 Gunicorn workers the effective limit is up to 5 attempts per minute **per worker**, and counts reset on restart. Module 8 adds Redis, where the limiter can share its counts (`storage_uri="redis://..."`). Locally, all requests come from Docker's address, so all local logins share one count.
 - **Visitor IP behind Docker or a proxy:** the app sees the address of whatever is directly in front of it. In local Docker that is the Docker network gateway (e.g. `172.18.0.1`), not the real visitor. Behind a trusted reverse proxy, the real IP would be read from `X-Forwarded-For`. The rate limit uses the same address.
 - **URL checks and DNS:** a normal domain name that points to a private address isn't caught when the link is saved (that would need a DNS lookup). Module 9's preview service should check the resolved address when it fetches a page.

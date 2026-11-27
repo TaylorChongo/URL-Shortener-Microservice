@@ -23,8 +23,12 @@ services:
 
   redis:
     image: redis:8-alpine #official redis 8 in a small image
+    # appendonly: write every change to a file on disk, so the logout list survives a restart
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6380:6379" #laptop ---> redis
+    volumes:
+      - redis-data:/data  # where redis keeps that file
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]  # healthy when redis answers "PONG"
       interval: 5s
@@ -49,3 +53,4 @@ services:
 
 volumes:
   postgres-data:
+  redis-data:

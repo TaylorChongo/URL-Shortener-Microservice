@@ -1,5 +1,6 @@
 import logging
 
+import redis
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from slowapi.errors import RateLimitExceeded
@@ -10,6 +11,7 @@ from app.config import DEBUG
 from app.errors import (
     http_exception_handler,
     rate_limit_handler,
+    redis_unavailable_handler,
     unexpected_exception_handler,
     validation_exception_handler,
 )
@@ -38,6 +40,8 @@ def create_app() -> FastAPI:
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(RateLimitExceeded, rate_limit_handler)
+    app.add_exception_handler(redis.exceptions.ConnectionError, redis_unavailable_handler)  # Redis is down
+    app.add_exception_handler(redis.exceptions.TimeoutError, redis_unavailable_handler)  # Redis is too slow
     app.add_exception_handler(Exception, unexpected_exception_handler)
 
     # slowapi looks for the limiter here
