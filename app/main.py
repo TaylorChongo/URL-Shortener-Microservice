@@ -6,7 +6,7 @@ from slowapi.errors import RateLimitExceeded
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.config import APP_ENV, DEBUG
+from app.config import DEBUG
 from app.errors import (
     http_exception_handler,
     rate_limit_handler,
@@ -17,6 +17,7 @@ from app.middleware import log_requests
 from app.rate_limit import limiter
 from app.routers.admin import admin_router
 from app.routers.auth import auth_router
+from app.routers.health import health_router
 from app.routers.redirect import redirect_router
 from app.routers.stats import analytics_router, stats_router
 from app.routers.urls import urls_router
@@ -42,10 +43,7 @@ def create_app() -> FastAPI:
     # slowapi looks for the limiter here
     app.state.limiter = limiter
 
-    @app.get("/health", tags=["health"], summary="Check that the service is running")
-    def health():
-        return {"status": "ok", "env": APP_ENV}
-
+    app.include_router(health_router)
     app.include_router(auth_router)
     # stats_router before urls_router: "/urls/stats" must be checked before "/urls/{short_code}"
     app.include_router(stats_router)

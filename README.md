@@ -514,6 +514,8 @@ url-shortener-microservice/
 | Tables, columns, indexes | [app/models.py](app/models.py), migrations in [alembic/versions/](alembic/versions/) |
 | Error format, 429 answer | [app/errors.py](app/errors.py) |
 | Request logs | [app/middleware.py](app/middleware.py) |
+| Health check (database + Redis) | [app/routers/health.py](app/routers/health.py) |
+| Redis connection | [app/redis_client.py](app/redis_client.py) |
 | Settings (environment variables) | [app/config.py](app/config.py), [.env.example](.env.example) |
 | Router order (stats before urls, redirect last) | [app/main.py](app/main.py) |
 
@@ -590,7 +592,7 @@ IP Geolocation by [DB-IP](https://db-ip.com), licensed under [CC BY 4.0](https:/
 docker compose up --build -d
 docker compose ps
 ```
-Expected: `db` is `(healthy)` and `api` is `Up`.
+Expected: `db` and `redis` are `(healthy)` and `api` is `Up`.
 
 ### 4. Create the tables (run the migrations)
 ```bash
@@ -603,7 +605,7 @@ INFO  [alembic.runtime.migration] Running upgrade 6c4844556bc0 -> 81f75907bc05, 
 Check with `docker compose exec api alembic current`, which should print `81f75907bc05 (head)`.
 
 - Swagger UI: http://127.0.0.1:8000/docs
-- Health check: http://127.0.0.1:8000/health → `{"status":"ok","env":"development"}`
+- Health check: http://127.0.0.1:8000/health → `{"status":"ok","env":"development","database":"ok","redis":"ok"}`
 
 Edit any file in `app/` and save. The logs show `Reloading...` and the change is live, with no rebuild needed.
 
@@ -811,7 +813,10 @@ Each successful redirect saves one row in `clicks`:
 
 | Status | Body |
 |---|---|
-| **200** | `{"status": "ok", "env": "development"}` |
+| **200** | `{"status": "ok", "env": "development", "database": "ok", "redis": "ok"}` |
+| **503** | `{"status": "error", "env": "development", "database": "ok", "redis": "error"}` (any check failed) |
+
+It runs `SELECT 1` on the database and `PING` on Redis ([app/routers/health.py](app/routers/health.py)). `status` is `ok` only when every check is `ok`. Monitoring tools only need the status code.
 
 ### Error format
 
@@ -912,7 +917,7 @@ Authorize as `boss@mail.com`.
 docker compose -f docker-compose.yml -f docker-compose.prod.yml up --build -d
 docker compose exec api alembic upgrade head
 ```
-**Show:** `Starting gunicorn` and **4×** `Booting worker`. `/health` → `{"status": "ok", "env": "production"}`.
+**Show:** `Starting gunicorn` and **4×** `Booting worker`. `/health` → `{"status": "ok", "env": "production", "database": "ok", "redis": "ok"}`.
 
 ---
 
