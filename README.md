@@ -195,12 +195,13 @@ Logging in once returns **two tokens**:
 
 Each token is a JWT signed with `JWT_SECRET_KEY` (HS256). Its content is only:
 ```json
-{"sub": "10", "type": "access", "iat": 1795187916, "exp": 1795189716}
+{"sub": "10", "type": "access", "jti": "0445f46c5431495982ef2eff0c4c7dea", "iat": 1795187916, "exp": 1795189716}
 ```
 - **`sub`**: the user's id. **`exp`**: expiry, checked by PyJWT. **No password or personal data** is inside: the content is readable by anyone, only the signature is secret.
 - **`type`**: `access` or `refresh`. A refresh token can't be used to call the API, and an access token can't be used to refresh.
 - A **tampered** token (for example a changed user id) no longer matches its signature and is refused (401).
 - `get_current_user` also reloads the user on every request, so a **disabled** account (403) or deleted account (401) stops working at once, even with a valid token.
+- **`jti`**: a unique id per token, used by **logout** (module 8). `POST /api/v1/auth/logout` saves `revoked:<jti>` in Redis for both tokens, with a TTL equal to the time left until `exp`. Every token check ([app/security.py](app/security.py) `decode_token`) looks for that key, so a logged-out token is refused (401) on the very next request, by every worker. When the TTL ends, the token's own `exp` refuses it, so Redis can forget it. Tokens without a `jti` (made before logout existed) are refused: log in again.
 
 Login follows the **OAuth2 password flow** (form fields `username` = email, `password`), so Swagger's **Authorize** button shows a login form and attaches the token to every request automatically. Because protected routes now check a token instead of a password, bcrypt runs only at login.
 
@@ -494,7 +495,8 @@ url-shortener-microservice/
 
 | Topic | File |
 |---|---|
-| Register, login, refresh | [app/routers/auth.py](app/routers/auth.py) |
+| Register, login, refresh, logout | [app/routers/auth.py](app/routers/auth.py) |
+| Logout blacklist (`revoked:<jti>` in Redis) | [app/security.py](app/security.py) `decode_token`, `revoke_token` |
 | Making and reading JWT tokens, password hashing | [app/security.py](app/security.py) |
 | "Login required" (`get_current_user`), premium and admin guards | [app/dependencies.py](app/dependencies.py) |
 | Login rate limit | [app/rate_limit.py](app/rate_limit.py) (the limiter), `@limiter.limit` in [app/routers/auth.py](app/routers/auth.py), the limit in [app/config.py](app/config.py) |
@@ -657,7 +659,8 @@ Protected routes need `Authorization: Bearer <access_token>`. Without a valid to
 |---|---|---|---|
 | `POST /api/v1/auth/register` `{"email", "password"}` | – | **201** `{"id", "email", "is_active", "is_premium", "tier", "created_at"}` | **409** email already registered · **422** invalid email or password not 8–72 characters |
 | `POST /api/v1/auth/login` form: `username` (email), `password` | – | **200** `{"access_token", "refresh_token", "token_type": "bearer", "expires_in": 1800}` | **401** incorrect email or password · **403** account disabled · **429** more than 5 attempts per minute |
-| `POST /api/v1/auth/refresh` `{"refresh_token"}` | – | **200** `{"access_token", "token_type", "expires_in"}` | **401** invalid, expired or wrong-type token · **403** account disabled |
+| `POST /api/v1/auth/refresh` `{"refresh_token"}` | – | **200** `{"access_token", "token_type", "expires_in"}` | **401** invalid, expired, revoked or wrong-type token · **403** account disabled |
+| `POST /api/v1/auth/logout` `{"refresh_token"}` | access token | **204** (no body); both tokens stop working at once | **401** a token is invalid, expired, already revoked, or the two tokens belong to different accounts |
 
 Emails are stored in lowercase. Passwords are stored only as bcrypt hashes and are never returned. New users are always `tier: "free"`: the tier can't be set at registration.
 
@@ -873,6 +876,7 @@ docker compose exec api python -m app.manage set-tier boss@mail.com admin
 ### 2. JWT login
 Click **Authorize** → `ama@mail.com` / `secret123`. Or call **POST /api/v1/auth/login** and **show** the `access_token`, `refresh_token` and `expires_in: 1800`. Paste this test account's access token into [jwt.io](https://jwt.io) to show its content: only `sub`, `type`, `iat` and `exp`, no password. (Only do this with test tokens: a real token pasted into a website could be reused until it expires.)
 **POST /api/v1/auth/refresh** with the refresh token → a new access token.
+**POST /api/v1/auth/logout** with the refresh token in the body → **204**. Call **GET /api/v1/urls** with the old access token, or **/refresh** with the old refresh token → **401** `Token has been revoked`. Show the blacklist: `docker compose exec redis redis-cli --scan --pattern 'revoked:*'`.
 
 ### 3. Rate limit
 Call **POST /api/v1/auth/login** with a wrong password 6 times in a row → the 6th answers **429** with `Retry-After: 60`.
@@ -978,7 +982,8 @@ Stage 1 installs the packages into a virtual environment. Stage 2 copies only th
 
 ## Known limitations
 
-- **No token revocation:** JWTs are valid until they expire. Logging out happens on the client (forget the tokens); a stolen refresh token works for up to 7 days unless the account is disabled or `JWT_SECRET_KEY` is changed (which logs everyone out). A token blocklist would need shared storage such as Redis (module 8).
+- **Logout cancels only the tokens it is given:** tokens from another login (another device) keep working until they expire. There is no "log out everywhere" yet (it could use a per-user token version).
+- **Token checks need Redis:** if Redis is down, the blacklist can't be read, so requests that need a token fail instead of letting a logged-out token through. `/health` then shows `"redis": "error"`.
 - **Rate limit counts per worker:** slowapi keeps counts in each process's memory, so with 4 Gunicorn workers the effective limit is up to 5 attempts per minute **per worker**, and counts reset on restart. Module 8 adds Redis, where the limiter can share its counts (`storage_uri="redis://..."`). Locally, all requests come from Docker's address, so all local logins share one count.
 - **Visitor IP behind Docker or a proxy:** the app sees the address of whatever is directly in front of it. In local Docker that is the Docker network gateway (e.g. `172.18.0.1`), not the real visitor. Behind a trusted reverse proxy, the real IP would be read from `X-Forwarded-For`. The rate limit uses the same address.
 - **URL checks and DNS:** a normal domain name that points to a private address isn't caught when the link is saved (that would need a DNS lookup). Module 9's preview service should check the resolved address when it fetches a page.

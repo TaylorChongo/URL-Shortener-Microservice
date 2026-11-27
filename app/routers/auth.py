@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.exc import IntegrityError
 
 from app.config import ACCESS_TOKEN_MINUTES, LOGIN_RATE_LIMIT
-from app.dependencies import get_user_repository
+from app.dependencies import get_user_repository, oauth2_scheme
 from app.rate_limit import limiter
 from app.repositories import UserRepository
 from app.routers.helpers import API_PREFIX
@@ -22,10 +22,11 @@ from app.security import (
     create_refresh_token,
     hash_password,
     read_token,
+    revoke_token,
     verify_password,
 )
 
-# ---------- /api/v1/auth: register, login, refresh ----------
+# ---------- /api/v1/auth: register, login, refresh, logout ----------
 
 auth_router = APIRouter(prefix=f"{API_PREFIX}/auth", tags=["auth"])
 
@@ -122,3 +123,38 @@ def refresh(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account is disabled")
 
     return AccessTokenResponse(access_token=create_access_token(user.id), expires_in=ACCESS_TOKEN_MINUTES * 60)
+
+
+@auth_router.post(
+    "/logout",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Log out: cancel your access token and refresh token",
+    description=(
+        "Send your access token (Authorization header, as usual) and your refresh token in the body. "
+        "Both stop working immediately: they go on a blacklist in Redis until they would have expired anyway."
+    ),
+    responses={
+        401: {"model": ErrorResponse, "description": "A token is invalid, expired, already revoked, or belongs to another account"},
+    },
+)
+def logout(
+    body: RefreshRequest,
+    access_token: str = Depends(oauth2_scheme),  # the token from "Authorization: Bearer ..."
+) -> Response:
+    try:
+        # check both tokens first, so we never cancel only one of them
+        access_user_id = read_token(access_token, expected_type="access")
+        refresh_user_id = read_token(body.refresh_token, expected_type="refresh")
+        if access_user_id != refresh_user_id:
+            raise InvalidTokenError("The refresh token belongs to another account")
+
+        revoke_token(access_token, expected_type="access")
+        revoke_token(body.refresh_token, expected_type="refresh")
+    except InvalidTokenError as error:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(error),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
