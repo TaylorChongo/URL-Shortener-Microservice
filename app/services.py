@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 
 from app.geoip import find_location
 from app.models import URL, User
-from app.repositories import TagRepository, URLRepository
+from app.repositories import TagRepository, URLRepository, UserRepository
 
 ALPHABET = string.ascii_letters + string.digits
 CODE_LENGTH = 6
@@ -67,9 +67,10 @@ def check_can_use_alias(user: User) -> None:
 
 
 class UrlShortenerService:
-    def __init__(self, urls: URLRepository, tags: TagRepository) -> None:
+    def __init__(self, urls: URLRepository, tags: TagRepository, users: UserRepository) -> None:
         self.urls = urls
         self.tags = tags
+        self.users = users
 
     def generate_code(self) -> str:
         code = ""
@@ -81,6 +82,8 @@ class UrlShortenerService:
         existing = self.urls.get_user_link_for_url(user.id, original_url)
         if existing is not None:
             raise DuplicateURLError(existing)
+
+        user = self.users.lock_for_update(user)
 
         # tier rules: a new link is always active, and an alias is premium-only
         alias = details.get("custom_alias")

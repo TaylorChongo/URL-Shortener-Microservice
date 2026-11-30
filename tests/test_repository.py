@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from threading import Event
+from threading import Barrier, Event, Lock
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -8,7 +8,8 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.models import Tag, URL, User
-from app.repositories import TagRepository, URLRepository
+from app.repositories import TagRepository, URLRepository, UserRepository
+from app.services import TierLimitError, UrlShortenerService
 
 
 def create_user(session: Session) -> int:
@@ -130,6 +131,61 @@ def test_tag_creation_is_safe_when_a_concurrent_insert_exists(postgres_engine):
     with Session(postgres_engine) as session:
         assert session.scalar(select(func.count(Tag.id)).where(Tag.name == "shared-tag")) == 1
         assert session.scalar(select(func.count(URL.id))) == 2
+
+
+def test_concurrent_free_link_creation_respects_active_link_limit(postgres_engine):
+    with Session(postgres_engine) as session:
+        user_id = create_user(session)
+        for index in range(9):
+            create_url(session, user_id, f"existing{index}")
+
+    blocker = Session(postgres_engine)
+    blocker_user = blocker.get(User, user_id)
+    assert blocker_user is not None
+    UserRepository(blocker).lock_for_update(blocker_user)
+
+    ready = Barrier(3)
+    worker_pids = []
+    worker_pids_lock = Lock()
+
+    def add_link(index: int) -> str:
+        with Session(postgres_engine) as session:
+            user = session.get(User, user_id)
+            assert user is not None
+            pid = session.scalar(text("SELECT pg_backend_pid()"))
+            with worker_pids_lock:
+                worker_pids.append(pid)
+            ready.wait(timeout=5)
+            service = UrlShortenerService(
+                URLRepository(session),
+                TagRepository(session),
+                UserRepository(session),
+            )
+            try:
+                service.shorten(
+                    user=user,
+                    original_url=f"https://example.test/concurrent{index}",
+                    tag_names=[],
+                    details={},
+                )
+            except TierLimitError:
+                return "limit"
+            return "created"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(add_link, index) for index in range(2)]
+        ready.wait(timeout=5)
+        try:
+            for pid in worker_pids:
+                wait_for_lock(postgres_engine, pid)
+        finally:
+            blocker.commit()
+            blocker.close()
+
+        assert sorted(future.result(timeout=5) for future in futures) == ["created", "limit"]
+
+    with Session(postgres_engine) as session:
+        assert session.scalar(select(func.count(URL.id))) == 10
 
 
 def test_link_update_waits_for_row_lock(postgres_engine):

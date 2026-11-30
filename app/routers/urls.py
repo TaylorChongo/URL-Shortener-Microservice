@@ -1,9 +1,15 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.exc import IntegrityError
 
-from app.dependencies import get_current_user, get_shortener_service, get_tag_repository, get_url_repository
+from app.dependencies import (
+    get_current_user,
+    get_shortener_service,
+    get_tag_repository,
+    get_url_repository,
+    get_user_repository,
+)
 from app.models import User
-from app.repositories import TagRepository, URLRepository, clean_tag_names
+from app.repositories import TagRepository, URLRepository, UserRepository, clean_tag_names
 from app.routers.helpers import (
     API_PREFIX,
     CONFLICT,
@@ -152,6 +158,7 @@ def update_url(
     current_user: User = Depends(get_current_user),
     urls: URLRepository = Depends(get_url_repository),
     tags: TagRepository = Depends(get_tag_repository),
+    users: UserRepository = Depends(get_user_repository),
 ) -> URLResponse:
     url = get_own_url_or_404(urls, current_user, short_code, for_update=True)
 
@@ -188,6 +195,8 @@ def update_url(
     live_now = is_live(url.is_active, url.expires_at)
     live_after = is_live(changes.get("is_active", url.is_active), changes.get("expires_at", url.expires_at))
     try:
+        if new_alias is not None or (not live_now and live_after):
+            current_user = users.lock_for_update(current_user)
         if new_alias is not None:
             check_can_use_alias(current_user)
         if not live_now and live_after:

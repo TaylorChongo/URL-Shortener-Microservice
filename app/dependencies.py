@@ -14,7 +14,7 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
 
 def get_shortener_service(db: Session = Depends(get_db)) -> UrlShortenerService:
-    return UrlShortenerService(URLRepository(db), TagRepository(db))
+    return UrlShortenerService(URLRepository(db), TagRepository(db), UserRepository(db))
 
 
 def get_user_repository(db: Session = Depends(get_db)) -> UserRepository:

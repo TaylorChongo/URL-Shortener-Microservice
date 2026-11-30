@@ -18,6 +18,10 @@ class UserRepository:
     def get_by_id(self, user_id: int) -> User | None:
         return self.db.get(User, user_id)
 
+    def lock_for_update(self, user: User) -> User:
+        self.db.refresh(user, with_for_update=True)
+        return user
+
     def create(self, email: str, hashed_password: str) -> User:
         user = User(email=email, hashed_password=hashed_password)
         self.db.add(user)
