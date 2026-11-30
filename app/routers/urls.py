@@ -245,7 +245,7 @@ def delete_url(
     current_user: User = Depends(get_current_user),
     urls: URLRepository = Depends(get_url_repository),
 ) -> Response:
-    url = get_own_url_or_404(urls, current_user, short_code)
+    url = get_own_url_or_404(urls, current_user, short_code, for_update=True)
 
     if permanent:
         urls.delete(url)
