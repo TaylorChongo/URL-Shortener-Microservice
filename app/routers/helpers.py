@@ -54,9 +54,12 @@ def raise_already_shortened(existing: URL) -> None:
 
 def raise_conflict_from_database(error: IntegrityError) -> None:
     # the error text names the database rule that refused the save
-    if "uq_urls_user_id_original_url" in str(error.orig):
+    message = str(error.orig)
+    if "uq_urls_user_id_original_url" in message:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="You already shortened this URL")
-    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This custom alias is already used")
+    if "ix_urls_custom_alias" in message:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This custom alias is already used")
+    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="The request conflicts with existing data")
 
 
 def hide_ip(ip_address) -> str:
@@ -82,13 +85,15 @@ def visitor_ip(request: Request) -> str:
     return request.client.host
 
 
-def get_own_url_or_404(urls: URLRepository, user: User, short_code: str) -> URL:
+def get_own_url_or_404(
+    urls: URLRepository, user: User, short_code: str, for_update: bool = False
+) -> URL:
     # Admins may reach any user's link. Everyone else only finds their own:
     # someone else's link looks exactly like a link that does not exist (404).
     if user.tier == "admin":
-        url = urls.get_by_code(short_code)
+        url = urls.get_by_code(short_code, for_update=for_update)
     else:
-        url = urls.get_for_user(user_id=user.id, code=short_code)
+        url = urls.get_for_user(user_id=user.id, code=short_code, for_update=for_update)
     if url is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="URL not found")
     return url

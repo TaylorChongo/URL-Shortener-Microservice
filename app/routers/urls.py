@@ -153,7 +153,7 @@ def update_url(
     urls: URLRepository = Depends(get_url_repository),
     tags: TagRepository = Depends(get_tag_repository),
 ) -> URLResponse:
-    url = get_own_url_or_404(urls, current_user, short_code)
+    url = get_own_url_or_404(urls, current_user, short_code, for_update=True)
 
     if not body.model_fields_set:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Send at least one field to update")

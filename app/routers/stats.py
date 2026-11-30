@@ -86,7 +86,7 @@ def get_stats(
         total_clicks=urls.count_clicks(user_id),
         top_urls=[
             TopURL(short_code=row.short_code, original_url=row.original_url, clicks=row.clicks)
-            for row in urls.top_urls(user_id, limit=5)
+            for row in urls.popular_urls(user_id, limit=5)
         ],
         clicks_last_7_days=[DayClicks(day=row.day, clicks=row.clicks) for row in urls.clicks_per_day(user_id, days=7)],
         urls_per_tag=[TagCount(tag=row.name, urls=row.urls) for row in urls.urls_per_tag(user_id)],

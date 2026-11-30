@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session, selectinload
 
 from app.models import URL, Click, Tag, User, url_tags
@@ -66,13 +67,9 @@ class TagRepository:
         if not clean_names:
             return []
 
-        existing_tags = list(self.db.scalars(select(Tag).where(Tag.name.in_(clean_names))))
-        existing_names = [tag.name for tag in existing_tags]
-
-        new_tags = [Tag(name=name) for name in clean_names if name not in existing_names]
-        self.db.add_all(new_tags)
-
-        return existing_tags + new_tags
+        statement = insert(Tag).values([{"name": name} for name in clean_names])
+        self.db.execute(statement.on_conflict_do_nothing(index_elements=[Tag.name]))
+        return list(self.db.scalars(select(Tag).where(Tag.name.in_(clean_names))))
 
 
 class URLRepository:
@@ -102,17 +99,39 @@ class URLRepository:
         self.db.commit()
         return url
 
-    def get_by_code(self, code: str) -> URL | None:
+    def get_by_code(self, code: str, for_update: bool = False) -> URL | None:
         # a link opens with its short code or with its custom alias (both have a unique index)
         statement = select(URL).where(or_(URL.short_code == code, URL.custom_alias == code))
+        if for_update:
+            statement = statement.with_for_update()
         return self.db.scalar(statement)
 
-    def get_for_user(self, user_id: int, code: str) -> URL | None:
+    def get_for_user(self, user_id: int, code: str, for_update: bool = False) -> URL | None:
         # "this user's link whose short code OR custom alias is <code>" (both have a unique index)
         statement = (
             select(URL)
             .where(or_(URL.short_code == code, URL.custom_alias == code), URL.user_id == user_id)
             .options(selectinload(URL.tags))
+        )
+        if for_update:
+            statement = statement.with_for_update()
+        return self.db.scalar(statement)
+
+    def active_urls(self, code: str) -> URL | None:
+        now = datetime.now(timezone.utc)
+        statement = select(URL).where(
+            or_(URL.short_code == code, URL.custom_alias == code),
+            URL.is_active.is_(True),
+            or_(URL.expires_at.is_(None), URL.expires_at > now),
+        )
+        return self.db.scalar(statement)
+
+    def expired_urls(self, code: str) -> URL | None:
+        now = datetime.now(timezone.utc)
+        statement = select(URL).where(
+            or_(URL.short_code == code, URL.custom_alias == code),
+            URL.is_active.is_(True),
+            URL.expires_at <= now,
         )
         return self.db.scalar(statement)
 
@@ -188,7 +207,7 @@ class URLRepository:
         statement = select(func.coalesce(func.sum(URL.click_count), 0)).where(URL.user_id == user_id)
         return self.db.scalar(statement)
 
-    def top_urls(self, user_id: int, limit: int) -> list:
+    def popular_urls(self, user_id: int, limit: int) -> list:
         statement = (
             select(URL.short_code, URL.original_url, URL.click_count.label("clicks"))
             .where(URL.user_id == user_id)

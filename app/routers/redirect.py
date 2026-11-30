@@ -1,10 +1,9 @@
-from datetime import datetime, timezone
-
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 
-from app.dependencies import get_shortener_service
+from app.dependencies import get_shortener_service, get_url_repository
 from app.redirect_cache import cache_link, get_cached_link
+from app.repositories import URLRepository
 from app.routers.helpers import visitor_ip
 from app.schemas import ErrorResponse
 from app.services import UrlShortenerService
@@ -36,6 +35,7 @@ def redirect_to_url(
     code: str,
     request: Request,
     service: UrlShortenerService = Depends(get_shortener_service),
+    urls: URLRepository = Depends(get_url_repository),
 ) -> RedirectResponse:
     # 1. Redis first: only working links are in the cache, so a hit can redirect straight away
     cached = get_cached_link(code)
@@ -44,13 +44,16 @@ def redirect_to_url(
         url_id = cached["id"]
         original_url = cached["original_url"]
     else:
-        # 2. Not in the cache: ask the database and do the usual checks
-        url = service.find(code)
+        # 2. Not in the cache: ask the repository for a live link
+        url = urls.active_urls(code)
         if url is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Short URL not found")
-        if not url.is_active:
-            raise HTTPException(status_code=status.HTTP_410_GONE, detail="This short link has been switched off")
-        if url.expires_at is not None and url.expires_at <= datetime.now(timezone.utc):
+            if urls.expired_urls(code) is not None:
+                raise HTTPException(status_code=status.HTTP_410_GONE, detail="This short link has expired")
+            existing = urls.get_by_code(code)
+            if existing is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Short URL not found")
+            if not existing.is_active:
+                raise HTTPException(status_code=status.HTTP_410_GONE, detail="This short link has been switched off")
             raise HTTPException(status_code=status.HTTP_410_GONE, detail="This short link has expired")
 
         # 3. It works: save it in the cache for the next visits
