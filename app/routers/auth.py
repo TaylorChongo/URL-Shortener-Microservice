@@ -36,13 +36,19 @@ auth_router = APIRouter(prefix=f"{API_PREFIX}/auth", tags=["auth"])
     response_model=UserRead,
     status_code=status.HTTP_201_CREATED,
     summary="Create a new account",
-    description="Send an email and a password (8 to 72 characters). The password is stored hashed, never as plain text.",
+    description=(
+        "Send an email and a password (8 to 72 characters). The password is stored hashed, never as plain text. "
+        f"Rate limited per visitor address ({LOGIN_RATE_LIMIT})."
+    ),
     responses={
         409: {"model": ErrorResponse, "description": "This email is already registered"},
+        429: {"model": ErrorResponse, "description": "Too many registration attempts: wait before trying again"},
         422: {"model": ValidationErrorResponse, "description": "The email or password is not valid"},
     },
 )
+@limiter.limit(LOGIN_RATE_LIMIT)
 def register(
+    request: Request,
     body: UserCreate,
     users: UserRepository = Depends(get_user_repository),
 ) -> UserRead:

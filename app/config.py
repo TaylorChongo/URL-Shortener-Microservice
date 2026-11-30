@@ -15,5 +15,5 @@ JWT_SECRET_KEY = config("JWT_SECRET_KEY")
 ACCESS_TOKEN_MINUTES = config("ACCESS_TOKEN_MINUTES", default=30, cast=int)
 REFRESH_TOKEN_DAYS = config("REFRESH_TOKEN_DAYS", default=7, cast=int)
 
-# how many login attempts one address may make, e.g. "5/minute"
+# how many login and registration attempts one address may make, e.g. "5/minute"
 LOGIN_RATE_LIMIT = config("LOGIN_RATE_LIMIT", default="5/minute")

@@ -234,7 +234,7 @@ Then an admin can change other users with `PATCH /api/v1/admin/users/{user_id}` 
 
 ### Rate limiting
 
-`POST /api/v1/auth/login` accepts **5 attempts per minute** per visitor address (`LOGIN_RATE_LIMIT`). Every attempt counts, right or wrong, so a password-guessing program is stopped almost immediately. The 6th attempt gets:
+`POST /api/v1/auth/login` and `POST /api/v1/auth/register` are each limited per visitor address by `LOGIN_RATE_LIMIT` (default: **5 attempts per minute**). Every attempt counts, including failed logins and registration requests. The 6th attempt gets:
 ```json
 {"status_code": 429, "message": "Too many attempts (5 per 1 minute): try again in a minute"}
 ```
@@ -569,7 +569,7 @@ All settings come from environment variables. Locally they are read from a `.env
 | `JWT_SECRET_KEY` | *(a long random string)* | **Required.** Signs the tokens. Keep it secret; anyone with it could create tokens. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(64))"`. Changing it logs everyone out. |
 | `ACCESS_TOKEN_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_DAYS` | `7` | Refresh token lifetime |
-| `LOGIN_RATE_LIMIT` | `5/minute` | Login attempts allowed per visitor address |
+| `LOGIN_RATE_LIMIT` | `5/minute` | Login and registration attempts allowed per visitor address |
 | `GEOIP_DATABASE_PATH` | `data/dbip-city-lite.mmdb` | Optional. Where the IP location file is. If the file is missing, the app still runs and logs a warning; country and city stay empty. |
 
 `.env` is listed in `.gitignore`, so real secrets are never committed. Only `.env.example` is in the repository.
@@ -680,6 +680,7 @@ Alembic can also run from a local virtual environment (`pip install -r requireme
 Install the development dependencies with `pip install -r requirements-dev.txt`, then run `python -m pytest`.
 Repository concurrency tests need a dedicated PostgreSQL database set in `TEST_DATABASE_URL`. They create and
 drop a temporary schema there, so do not point this setting at a production database.
+GitHub Actions runs the same test suite on every push and pull request, using a temporary PostgreSQL service.
 
 ---
 
