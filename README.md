@@ -27,10 +27,11 @@ GET  /api/v1/analytics/aB3xY9   (premium)                                       
 7. [Project structure](#project-structure)
 8. [Configuration](#configuration)
 9. [Running the project](#running-the-project)
-10. [API reference](#api-reference)
-11. [Demo walkthrough](#demo-walkthrough)
-12. [Design decisions](#design-decisions)
-13. [Known limitations](#known-limitations)
+10. [Running tests](#running-tests)
+11. [API reference](#api-reference)
+12. [Demo walkthrough](#demo-walkthrough)
+13. [Design decisions](#design-decisions)
+14. [Known limitations](#known-limitations)
 
 ---
 
@@ -671,6 +672,14 @@ docker compose exec api alembic current                                         
 docker compose exec api alembic check                                              # do the models need a new migration?
 ```
 Alembic can also run from a local virtual environment (`pip install -r requirements.txt`, then `python -m alembic ...`). On the development machine, Windows application control blocked `alembic.exe` and one of SQLAlchemy's compiled modules, which is why the commands above run in Docker.
+
+---
+
+## Running tests
+
+Install the development dependencies with `pip install -r requirements-dev.txt`, then run `python -m pytest`.
+Repository concurrency tests need a dedicated PostgreSQL database set in `TEST_DATABASE_URL`. They create and
+drop a temporary schema there, so do not point this setting at a production database.
 
 ---
 
