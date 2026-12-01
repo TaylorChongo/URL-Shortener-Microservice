@@ -4,6 +4,8 @@ A REST API that turns long URLs into short codes and redirects short codes back 
 
 **Module 7** secures the platform: **JWT** login with access and refresh tokens, **role-based access control** (free, premium and admin users), **tier limits** (free accounts: 10 active links, no custom alias, no detailed analytics), **login rate limiting** and **URL input checks**.
 
+**Module 8** prepares it for traffic: **Redis** caching for redirects, **Celery** workers recording visits in the background (write-behind), a **nightly cleanup** of expired links, and **structured JSON logging**.
+
 It is built with **FastAPI**, stores data in **PostgreSQL** through the **SQLAlchemy 2.x ORM**, manages the schema with **Alembic** migrations, and runs with **Docker Compose**. Interactive **Swagger** documentation is generated automatically.
 
 ```
@@ -22,7 +24,7 @@ GET  /api/v1/analytics/aB3xY9   (premium)                                       
 2. [Why FastAPI instead of Flask / Django](#why-fastapi-instead-of-flask--django)
 3. [Architecture](#architecture)
 4. [Security and access control (module 7)](#security-and-access-control-module-7)
-5. [Redis and caching (module 8)](#redis-and-caching-module-8)
+5. [Redis, caching and background workers (module 8)](#redis-caching-and-background-workers-module-8)
 6. [Database and ORM](#database-and-orm)
 7. [Project structure](#project-structure)
 8. [Configuration](#configuration)
@@ -49,6 +51,7 @@ GET  /api/v1/analytics/aB3xY9   (premium)                                       
 | PyJWT | Creates and checks the JWT access and refresh tokens |
 | pwdlib + bcrypt | Password hashing |
 | slowapi | Rate limiting on the login endpoint |
+| Celery | Background workers (async click tracking) and the nightly scheduler (Beat), with Redis as the broker |
 | maxminddb + DB-IP City Lite | Offline IP → country and city lookup for visits |
 | python-decouple | Reads configuration from environment variables / `.env` |
 | Gunicorn + Uvicorn workers | Production server with several worker processes |
@@ -155,7 +158,7 @@ flowchart LR
 | App factory | `main.py` | Builds the app and plugs in routers, middleware, error handlers and the rate limiter |
 | Routes | `routers/` | HTTP only: read the request, call a repository or service, return the response. One file per topic (auth, urls, stats, admin, redirect) |
 | Schemas | `schemas.py` | The shape of requests, responses and errors, plus the URL safety checks |
-| Service | `services.py` | Business logic: unique codes, alias and duplicate checks, **tier limits**, recording visits |
+| Service | `services.py` | Business logic: unique codes, alias and duplicate checks, **tier limits** |
 | Security | `security.py` | Password hashing, creating and reading JWT tokens |
 | Dependencies | `dependencies.py` | Builds repositories, reads the access token (`get_current_user`), role guards (`require_premium`, `require_admin`) |
 | Rate limit | `rate_limit.py` | The slowapi limiter used on login |
@@ -176,6 +179,11 @@ docker-compose.yml
  │     ├── connects to postgresql://db:5432
  │     ├── ./data is shared read-only (the IP location file), in development and production
  │     └── development: ./app, ./alembic and alembic.ini are shared with the container
+ ├── worker (built from Dockerfile)  runs the Celery tasks (click tracking, nightly archive)
+ │     ├── queues read from Redis db 1, connects to the same database as the API
+ │     └── ./data is shared read-only (the IP location file, used when a click is recorded)
+ ├── beat  (built from Dockerfile)   fires the scheduled tasks (nightly archive, 3:00 AM UTC)
+ ├── redis (redis:8-alpine)          caches redirects, the logout list, and carries the task queue
  └── db   (postgres:18-alpine)       port 5433 → your PC (development only, hidden in production)
        └── named volume "postgres-data"   data survives restarts
 ```
@@ -261,9 +269,19 @@ Disguised addresses such as `http://2130706433/` or `http://0x7f.0.0.1/` are nor
 
 ---
 
-## Redis and caching (module 8)
+## Redis, caching and background workers (module 8)
 
 Redis runs as its own container (`redis` in [docker-compose.yml](docker-compose.yml)) and is used by [app/redis_client.py](app/redis_client.py). It keeps every change on disk (`--appendonly yes`, volume `redis-data`), so its data survives a restart.
+
+Redis is really three servers in one, split by *database number*:
+
+| Database | What lives there |
+|---|---|
+| `0` | the redirect cache and the logout blacklist (app keys) |
+| `1` | the **Celery broker**: the queue of messages "record this click", "archive expired links" |
+| `2` | Celery's task results |
+
+App keys:
 
 | Key | Value | Lives for | Used by |
 |---|---|---|---|
@@ -283,6 +301,41 @@ Only **working** links are cached, so a hit never needs the checks again:
 - **Expiry:** the TTL is never longer than the time left until `expires_at`, so Redis forgets the link the moment it stops working.
 
 **Fail open:** if Redis is down, the redirect just uses Postgres (and logs a warning). The cache only makes things faster, so this is safe. Token checks do the opposite (fail closed, 503), because they protect accounts.
+
+### Background workers (Celery, write-behind)
+
+Recording a visit used to happen inside the redirect: a `clicks` row, a counter update and an IP location lookup, all before the visitor got their `302`. Now the redirect does the **write-behind** pattern: it drops a small message on the Redis queue and returns immediately. A separate **worker** container picks the message up and does the slow part in the background.
+
+```
+visitor → redirect (1 ms) → Redis queue (db 1) → worker → Postgres (clicks row + counter + geo lookup)
+```
+
+- The task: [app/tasks.py](app/tasks.py) `record_click`, with its own database session (workers live outside any request). If the database hiccups, Celery retries with exponential backoff (up to 5 times). The +1 on `click_count` is still done by PostgreSQL, so parallel visits are all counted.
+- **Fail open, again:** if Redis is down, the visit is simply not recorded (a warning is logged). A missing statistic is better than a broken redirect.
+- Statistics can therefore lag a moment behind the redirect (under a second when the queue is empty).
+
+Two containers run Celery ([docker-compose.yml](docker-compose.yml)):
+
+| Container | Runs | What it is |
+|---|---|---|
+| `worker` | `celery -A app.celery_app worker` | the "kitchen": executes the queued tasks |
+| `beat` | `celery -A app.celery_app beat` | the "alarm clock": fires the scheduled tasks |
+
+### Nightly cleanup (Celery Beat)
+
+Every night at **3:00 AM UTC** (the [beat schedule](app/celery_app.py)), the worker runs `archive_expired_urls`: one `UPDATE` stamps `archived_at = now()` on every link whose `expires_at` has passed and that hasn't been stamped yet. Archived links are easy to find later, for example for a bulk delete. Redirects don't change: an expired link already answers **410**, whether or not it has been archived.
+
+To try the job without waiting for 3 AM:
+```bash
+docker compose exec worker python -c "from app.tasks import archive_expired_urls; print(archive_expired_urls.apply().get())"
+```
+
+### Structured JSON logging
+
+Every log line (API, worker, request middleware, error handlers) is one JSON object: `time`, `level`, `logger`, `message`, plus any extra fields (method, path, status, duration, client IP), with stack traces in an `exception` field. Log tools can then answer "every 500 in the last hour" with a filter instead of a human reading lines. The formatter lives in [app/logging_config.py](app/logging_config.py); the Celery worker is wired to the same one, so all containers speak the same log language.
+
+- **Security warnings** (401, 403, 429) and **5xx errors** are logged at `WARNING` / `ERROR` with the visitor's address and the path.
+- Request logs carry method, path, status, duration in ms and client IP on every line.
 
 ---
 
@@ -376,6 +429,7 @@ How to read it:
 | 6 | `0c6a9ac83683` | Add `custom_alias`, `title`, `description`, `favicon`, `is_active`, `expires_at` and `click_count` to `urls` | added the `click_count >= 0` CHECK, and a **data step** that fills `click_count` from the clicks already recorded |
 | 7 | `6c4844556bc0` | Add `ip_address`, `user_agent`, `referrer`, `city`, `country` to `clicks` | required columns on a table with existing rows: added **temporary defaults** (`0.0.0.0`, empty) for old rows, then removed them so new clicks must provide real values |
 | 8 | `81f75907bc05` | One link per URL per user: unique index on `(user_id, md5(original_url))` | a **data step first merges existing duplicates** (see below), otherwise the index can't be created |
+| 9 | `f1e91b0b0a0d` | Add nullable `archived_at` to `urls` (stamped by the nightly cleanup job) | – |
 
 Each migration was autogenerated from the models, **reviewed**, corrected where needed, then applied. Autogenerate doesn't detect `CHECK` constraints or data changes, which is why migrations 5–8 needed manual additions. Every migration has a working `downgrade()`, and migrations 4–8 were tested by running `upgrade → downgrade → upgrade`.
 
@@ -489,6 +543,11 @@ url-shortener-microservice/
 │   ├── repositories.py     # UserRepository, TagRepository, URLRepository
 │   ├── security.py         # password hashing, JWT create/read
 │   ├── services.py         # UrlShortenerService, tier limits
+│   ├── celery_app.py       # Celery app + the nightly beat schedule
+│   ├── tasks.py            # background tasks: record_click, archive_expired_urls
+│   ├── redis_client.py     # shared Redis client (cache, logout list)
+│   ├── redirect_cache.py   # the url:<code> cache helpers
+│   ├── logging_config.py   # the JSON log formatter
 │   ├── geoip.py            # find_location(ip) → (country, city)
 │   ├── schemas.py          # Pydantic models, SafeHttpUrl (URL checks)
 │   ├── dependencies.py     # repositories, get_current_user (JWT), require_premium, require_admin
@@ -505,7 +564,7 @@ url-shortener-microservice/
 │   └── middleware.py       # request logging middleware
 ├── alembic/
 │   ├── env.py              # reads DATABASE_URL, targets Base.metadata
-│   └── versions/           # the 8 migrations
+│   └── versions/           # the 9 migrations
 ├── scripts/
 │   └── download_location_file.py   # downloads the IP location file into data/
 ├── data/                   # IP location file (not in Git, see "Running the project")
@@ -530,7 +589,8 @@ url-shortener-microservice/
 | Create, list, get, update, delete links | [app/routers/urls.py](app/routers/urls.py) |
 | Tag search (`?tag=`) | [app/routers/urls.py](app/routers/urls.py) `list_urls`, query in [app/repositories.py](app/repositories.py) `list_for_user` |
 | Free tier limits (10 active links, no custom alias) | [app/services.py](app/services.py) `check_can_add_active_link`, `check_can_use_alias` |
-| Short codes, duplicate check, recording a visit | [app/services.py](app/services.py) `UrlShortenerService` |
+| Short codes, duplicate check | [app/services.py](app/services.py) `UrlShortenerService` |
+| Recording a visit (in the background) | [app/tasks.py](app/tasks.py) `record_click` |
 | Unsafe URL checks | [app/schemas.py](app/schemas.py) `SafeHttpUrl` |
 | Stats and premium analytics | [app/routers/stats.py](app/routers/stats.py) |
 | Admin endpoints | [app/routers/admin.py](app/routers/admin.py) |
@@ -566,6 +626,8 @@ All settings come from environment variables. Locally they are read from a `.env
 | `DATABASE_URL` | `postgresql+psycopg://shortener:change-me@127.0.0.1:5433/shortener` | Used by **local** tools (Alembic, scripts). Docker Compose builds its own URL for the API (`@db:5432`). Required: the app refuses to start without it. |
 | `REDIS_URL` | `redis://127.0.0.1:6380/0` | Used by **local** tools. Docker Compose sets `redis://redis:6379/0` for the API |
 | `REDIRECT_CACHE_SECONDS` | `3600` | Longest time a short link stays in the redirect cache |
+| `CELERY_BROKER_URL` | `redis://127.0.0.1:6380/1` | Where the API drops task messages for the workers. Docker Compose sets `redis://redis:6379/1` |
+| `CELERY_RESULT_BACKEND` | `redis://127.0.0.1:6380/2` | Where workers store task results (used by the manual runs in the README) |
 | `JWT_SECRET_KEY` | *(a long random string)* | **Required.** Signs the tokens. Keep it secret; anyone with it could create tokens. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(64))"`. Changing it logs everyone out. |
 | `ACCESS_TOKEN_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_DAYS` | `7` | Refresh token lifetime |
@@ -624,7 +686,7 @@ IP Geolocation by [DB-IP](https://db-ip.com), licensed under [CC BY 4.0](https:/
 docker compose up --build -d
 docker compose ps
 ```
-Expected: `db` and `redis` are `(healthy)` and `api` is `Up`.
+Expected: `db` and `redis` are `(healthy)` and `api`, `worker` and `beat` are `Up`. `worker` handles the click queue; `beat` fires the nightly schedule (both wait for a healthy Redis).
 
 ### 4. Create the tables (run the migrations)
 ```bash
@@ -632,9 +694,9 @@ docker compose exec api alembic upgrade head
 ```
 Expected last line:
 ```
-INFO  [alembic.runtime.migration] Running upgrade 6c4844556bc0 -> 81f75907bc05, one link per url per user
+INFO  [alembic.runtime.migration] Running upgrade 81f75907bc05 -> f1e91b0b0a0d, add archived_at to urls
 ```
-Check with `docker compose exec api alembic current`, which should print `81f75907bc05 (head)`.
+Check with `docker compose exec api alembic current`, which should print `f1e91b0b0a0d (head)`.
 
 - Swagger UI: http://127.0.0.1:8000/docs
 - Health check: http://127.0.0.1:8000/health → `{"status":"ok","env":"development","database":"ok","redis":"ok"}`
@@ -840,7 +902,7 @@ Test redirects in the **browser's address bar**: Swagger's *Try it out* can't fo
 
 ### What a visit records
 
-Each successful redirect saves one row in `clicks`:
+Each successful redirect queues one visit for the **Celery worker** (see [Background workers](#background-workers-celery-write-behind)); the worker writes the `clicks` row a moment later:
 
 | Column | Taken from |
 |---|---|
@@ -894,11 +956,12 @@ If **Redis** can't be reached (down or too slow), the answer is `503` with `"Ser
 
 ### Request logs
 
-Every request is logged by the middleware in [app/middleware.py](app/middleware.py):
+Every request is logged by the middleware in [app/middleware.py](app/middleware.py) as one JSON line (see [Structured JSON logging](#structured-json-logging)):
+```json
+{"time": "2026-11-20T16:30:04.513+00:00", "level": "INFO", "logger": "app.middleware", "message": "request", "method": "POST", "path": "/api/v1/urls", "status_code": 201, "duration_ms": 23.4, "client_ip": "172.18.0.1"}
+{"time": "2026-11-20T16:30:04.523+00:00", "level": "INFO", "logger": "app.middleware", "message": "request", "method": "GET", "path": "/aB3xY9", "status_code": 302, "duration_ms": 2.5, "client_ip": "172.18.0.1"}
 ```
-2026-11-20 16:30:04,513 INFO app.middleware: POST /api/v1/urls -> 201 (23.4 ms)
-2026-11-20 16:30:04,523 INFO app.middleware: GET /aB3xY9 -> 302 (2.5 ms)
-```
+401/403/429 responses are logged as `WARNING` (`security event: request refused`) and 5xx as `ERROR`, always with the visitor's address.
 
 ---
 
@@ -1028,7 +1091,7 @@ Stage 1 installs the packages into a virtual environment. Stage 2 copies only th
 
 - **Logout cancels only the tokens it is given:** tokens from another login (another device) keep working until they expire. There is no "log out everywhere" yet (it could use a per-user token version).
 - **Token checks need Redis:** if Redis is down, the blacklist can't be read, so requests that need a token answer **503** instead of letting a logged-out token through ("fail closed"). `/health` then shows `"redis": "error"`. Redis saves every change to disk (`--appendonly yes` and the `redis-data` volume), so the blacklist survives a restart or a recreated container.
-- **Rate limit counts per worker:** slowapi keeps counts in each process's memory, so with 4 Gunicorn workers the effective limit is up to 5 attempts per minute **per worker**, and counts reset on restart. Module 8 adds Redis, where the limiter can share its counts (`storage_uri="redis://..."`). Locally, all requests come from Docker's address, so all local logins share one count.
+- **Rate limit counts per worker:** slowapi keeps counts in each process's memory, so with 4 Gunicorn workers the effective limit is up to 5 attempts per minute **per worker**, and counts reset on restart. The limiter could share its counts now that Redis is part of the stack (`storage_uri="redis://..."`). Locally, all requests come from Docker's address, so all local logins share one count.
 - **Visitor IP behind Docker or a proxy:** the app sees the address of whatever is directly in front of it. In local Docker that is the Docker network gateway (e.g. `172.18.0.1`), not the real visitor. Behind a trusted reverse proxy, the real IP would be read from `X-Forwarded-For`. The rate limit uses the same address.
 - **URL checks and DNS:** a normal domain name that points to a private address isn't caught when the link is saved (that would need a DNS lookup). Module 9's preview service should check the resolved address when it fetches a page.
 - **Tier changes don't touch existing links:** a user moved from premium back to free keeps their aliases and active links; the limits only apply to new actions.
@@ -1037,7 +1100,7 @@ Stage 1 installs the packages into a virtual environment. Stage 2 copies only th
 - **URL spelling:** duplicates are detected on the URL as normalised by Pydantic (for example `https://python.org` and `https://python.org/` are the same), but not across other spellings such as `http://` vs `https://`, `www.` or extra query parameters.
 - **Alias vs short code at the same instant:** aliases are unique among aliases, and codes among codes (unique indexes). An alias matching another link's **short code** is checked by the app, so two requests at exactly the same moment could in theory get past that check.
 - **New tag race:** if two requests create the same **new** tag name at exactly the same moment, the second one can fail on the unique index. PostgreSQL's `INSERT ... ON CONFLICT DO NOTHING` would remove this.
-- **Visits are written synchronously** on each redirect (a click row and a counter update), even on a cache hit. Module 8 plans to move this to background tasks (Celery).
+- **Visits are recorded asynchronously:** a visit lands in the Celery queue and is written by the worker a moment later, so statistics can lag a redirect (under a second when the queue is empty). If Redis is down, a queued visit is lost (the redirect still works) — the worker's queue is in Redis, which does persist to disk, so a Redis restart does not lose it.
 - **Slow redirects while Redis is down:** each Redis attempt waits up to its 2-second timeout before falling back to Postgres, so redirects still work but take a few seconds. A circuit breaker (stop trying Redis for a short while after a failure) would remove the wait.
 - **Cache and an edit at the same instant:** a visit that read the old link from Postgres just before an edit was committed can put the old version back in the cache after the edit removed it. It then lives at most `REDIRECT_CACHE_SECONDS`. The same applies if Redis is down when the edit tries to remove the key.
 - **`offset` pagination** gets slower for very deep pages. Keyset pagination (`WHERE id < last_seen_id`) would keep it constant, and the `(user_id, id)` index already supports it.

@@ -54,6 +54,30 @@ def wait_for_lock(engine, pid: int) -> None:
     raise AssertionError(f"PostgreSQL backend {pid} did not wait for a lock")
 
 
+def test_archive_expired_urls_stamps_only_expired_links_once(postgres_engine):
+    yesterday = datetime.now(timezone.utc) - timedelta(days=1)
+    tomorrow = datetime.now(timezone.utc) + timedelta(days=1)
+
+    with Session(postgres_engine) as session:
+        user_id = create_user(session)
+        expired = create_url(session, user_id, "gone1", expires_at=yesterday)
+        never_expires = create_url(session, user_id, "live1")
+        expires_soon = create_url(session, user_id, "soon1", expires_at=tomorrow)
+
+        urls = URLRepository(session)
+        assert urls.archive_expired_urls() == 1  # only the expired link
+
+        session.expire_all()
+        assert session.get(URL, expired.id).archived_at is not None
+        assert session.get(URL, never_expires.id).archived_at is None
+        assert session.get(URL, expires_soon.id).archived_at is None
+
+        # a second run must not stamp anything again (archived_at stays set once)
+        first_stamp = session.get(URL, expired.id).archived_at
+        assert urls.archive_expired_urls() == 0
+        assert session.get(URL, expired.id).archived_at == first_stamp
+
+
 def test_repository_filters_links_and_orders_popular(postgres_engine):
     with Session(postgres_engine) as session:
         user_id = create_user(session)
