@@ -139,6 +139,21 @@ class URLRepository:
         )
         return self.db.scalar(statement)
 
+    def archive_expired_urls(self) -> int:
+        """Stamp every link whose expiry date has passed, once. Returns how many."""
+        now = datetime.now(timezone.utc)
+        result = self.db.execute(
+            update(URL)
+            .where(
+                URL.expires_at.is_not(None),
+                URL.expires_at <= now,
+                URL.archived_at.is_(None),
+            )
+            .values(archived_at=now)
+        )
+        self.db.commit()
+        return result.rowcount
+
     def list_for_user(self, user_id: int, limit: int, offset: int, tag: str | None = None) -> list[URL]:
         statement = select(URL).where(URL.user_id == user_id)
         if tag is not None:

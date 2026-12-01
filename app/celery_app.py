@@ -1,4 +1,5 @@
 from celery import Celery
+from celery.schedules import crontab
 
 from app.config import CELERY_BROKER_URL, CELERY_RESULT_BACKEND
 
@@ -23,3 +24,11 @@ celery_app.conf.update(
     task_reject_on_worker_lost=True,
     broker_connection_retry_on_startup=True,
 )
+
+# The nightly schedule, run by the beat container. 3:00 AM UTC, when traffic is lowest.
+celery_app.conf.beat_schedule = {
+    "archive-expired-urls-nightly": {
+        "task": "app.tasks.archive_expired_urls",
+        "schedule": crontab(hour=3, minute=0),
+    },
+}

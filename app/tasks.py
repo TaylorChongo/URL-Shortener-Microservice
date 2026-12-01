@@ -17,6 +17,28 @@ logger = logging.getLogger(__name__)
 
 @celery_app.task(
     bind=True,
+    name="app.tasks.archive_expired_urls",
+    autoretry_for=(OperationalError,),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    retry_jitter=True,
+    max_retries=5,
+)
+def archive_expired_urls(self: Task) -> int:
+    """Nightly cleanup: stamp links whose expiry date has passed as archived.
+
+    Runs from the beat scheduler, so the site never pays for it during the day.
+    """
+    with SessionLocal() as session:
+        urls = URLRepository(session)
+        archived = urls.archive_expired_urls()
+
+    logger.info("Archived %d expired link(s) (task %s)", archived, self.request.id)
+    return archived
+
+
+@celery_app.task(
+    bind=True,
     name="app.tasks.record_click",
     # the database hiccup is usually temporary: retry a few times, further apart each time
     autoretry_for=(OperationalError,),

@@ -51,6 +51,9 @@ class URL(Base):
     favicon: Mapped[str | None] = mapped_column(String(2048))
     is_active: Mapped[bool] = mapped_column(default=True, server_default=true())
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # stamped by the nightly cleanup job once the link's expiry date has passed,
+    # so dead links can be told apart from live ones and cleaned up in bulk later
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # stored number of visits, so reading it needs no counting
     click_count: Mapped[int] = mapped_column(default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
