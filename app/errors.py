@@ -49,7 +49,11 @@ def redis_unavailable_handler(request: Request, exc: Exception) -> JSONResponse:
 
 
 def unexpected_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    logger.exception("Unexpected error")
+    # the stack trace lands in the "exception" field of the JSON line
+    logger.exception(
+        "Unexpected error",
+        extra={"path": request.url.path, "client_ip": request.client.host if request.client else None},
+    )
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={"status_code": 500, "message": "Something went wrong on our side"},

@@ -1,7 +1,9 @@
 from celery import Celery
 from celery.schedules import crontab
+from celery.signals import setup_logging
 
 from app.config import CELERY_BROKER_URL, CELERY_RESULT_BACKEND
+from app.logging_config import configure_logging
 
 # The Celery app: one shared object for the API (which sends tasks) and the
 # worker containers (which run them). Redis is the message broker, the same
@@ -32,3 +34,9 @@ celery_app.conf.beat_schedule = {
         "schedule": crontab(hour=3, minute=0),
     },
 }
+
+
+@setup_logging.connect
+def _use_json_logging(**_kwargs) -> None:
+    # the worker's own logs go through the same JSON format as the API's
+    configure_logging()

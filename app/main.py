@@ -1,5 +1,3 @@
-import logging
-
 import redis
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -15,6 +13,7 @@ from app.errors import (
     unexpected_exception_handler,
     validation_exception_handler,
 )
+from app.logging_config import configure_logging
 from app.middleware import log_requests
 from app.rate_limit import limiter
 from app.routers.admin import admin_router
@@ -26,8 +25,7 @@ from app.routers.urls import urls_router
 
 
 def create_app() -> FastAPI:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    logging.getLogger("uvicorn.access").disabled = True
+    configure_logging()  # one JSON line per event, for humans and log tools alike
     
     app = FastAPI(
         title="URL Shortener",
