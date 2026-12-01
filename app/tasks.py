@@ -2,6 +2,7 @@ import logging
 
 import redis.exceptions
 from celery import Task
+from celery.exceptions import OperationalError as CeleryOperationalError
 from sqlalchemy.exc import OperationalError
 
 from app.celery_app import celery_app
@@ -79,5 +80,5 @@ def queue_click(url_id: int, ip_address: str, user_agent: str, referrer: str | N
     """
     try:
         record_click.delay(url_id, ip_address=ip_address, user_agent=user_agent, referrer=referrer)
-    except redis.RedisError as error:
+    except (redis.RedisError, CeleryOperationalError) as error:
         logger.warning("Visit to link %s not recorded, Redis is down: %s", url_id, error)
