@@ -271,6 +271,8 @@ Disguised addresses such as `http://2130706433/` or `http://0x7f.0.0.1/` are nor
 
 ## Redis, caching and background workers (module 8)
 
+> A **step-by-step testing guide** for everything in this section (with commands to run against the live containers) lives in [docs/module-8.md](docs/module-8.md).
+
 Redis runs as its own container (`redis` in [docker-compose.yml](docker-compose.yml)) and is used by [app/redis_client.py](app/redis_client.py). It keeps every change on disk (`--appendonly yes`, volume `redis-data`), so its data survives a restart.
 
 Redis is really three servers in one, split by *database number*:
