@@ -1,0 +1,61 @@
+import logging
+
+import redis.exceptions
+from celery import Task
+from sqlalchemy.exc import OperationalError
+
+from app.celery_app import celery_app
+from app.database import SessionLocal
+from app.geoip import find_location
+from app.repositories import URLRepository
+
+logger = logging.getLogger(__name__)
+
+# Background tasks. They run inside the worker containers, outside any request,
+# so each one opens (and closes) its own database session.
+
+
+@celery_app.task(
+    bind=True,
+    name="app.tasks.record_click",
+    # the database hiccup is usually temporary: retry a few times, further apart each time
+    autoretry_for=(OperationalError,),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    retry_jitter=True,
+    max_retries=5,
+)
+def record_click(
+    self: Task,
+    url_id: int,
+    ip_address: str,
+    user_agent: str,
+    referrer: str | None,
+) -> None:
+    """Write one visit (the "write-behind" part): the redirect only queues this task."""
+    country, city = find_location(ip_address)
+
+    with SessionLocal() as session:
+        urls = URLRepository(session)
+        urls.add_click(
+            url_id,
+            ip_address=ip_address,
+            user_agent=user_agent,
+            referrer=referrer,
+            country=country,
+            city=city,
+        )
+
+    logger.info("Recorded click on link %s (task %s)", url_id, self.request.id)
+
+
+def queue_click(url_id: int, ip_address: str, user_agent: str, referrer: str | None) -> None:
+    """Send a visit to the worker. Called from the redirect, never awaited.
+
+    Fail open: if Redis (the broker) is down the visitor still gets their redirect,
+    the visit is simply not recorded. A missing statistic is better than a broken link.
+    """
+    try:
+        record_click.delay(url_id, ip_address=ip_address, user_agent=user_agent, referrer=referrer)
+    except redis.RedisError as error:
+        logger.warning("Visit to link %s not recorded, Redis is down: %s", url_id, error)

@@ -6,12 +6,14 @@ from fastapi import HTTPException
 from app.routers import redirect
 
 
-class FakeService:
-    def __init__(self) -> None:
-        self.visits = []
+class FakeQueue:
+    """Stands in for the Celery task queue: remembers the visits sent to the worker."""
 
-    def record_visit(self, *args, **kwargs) -> None:
-        self.visits.append((args, kwargs))
+    def __init__(self) -> None:
+        self.clicks = []
+
+    def queue_click(self, url_id, ip_address, user_agent, referrer):
+        self.clicks.append((url_id, ip_address, user_agent, referrer))
 
 
 class FakeURLs:
@@ -38,15 +40,32 @@ def fake_request(monkeypatch):
     return SimpleNamespace(headers={})
 
 
-def test_redirects_active_link(fake_request):
-    service = FakeService()
+def test_redirects_active_link_and_queues_click(fake_request, monkeypatch):
+    queue = FakeQueue()
+    monkeypatch.setattr(redirect, "queue_click", queue.queue_click)
     url = SimpleNamespace(id=1, original_url="https://example.org", is_active=True, expires_at=None)
 
-    response = redirect.redirect_to_url("abc123", fake_request, service, FakeURLs(active=url))
+    response = redirect.redirect_to_url("abc123", fake_request, FakeURLs(active=url))
 
     assert response.status_code == 302
     assert response.headers["location"] == "https://example.org"
-    assert service.visits[0][0][0] == 1
+    # the visit was handed to the background queue, with the link's id and the visitor's IP
+    assert queue.clicks == [(1, "127.0.0.1", "", None)]
+
+
+def test_queued_click_survives_a_cache_hit(fake_request, monkeypatch):
+    """A redirect answered from the Redis cache still records the visit."""
+    queue = FakeQueue()
+    monkeypatch.setattr(redirect, "queue_click", queue.queue_click)
+    monkeypatch.setattr(
+        redirect, "get_cached_link", lambda code: {"id": 7, "original_url": "https://example.org"}
+    )
+
+    response = redirect.redirect_to_url("abc123", fake_request, FakeURLs())
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "https://example.org"
+    assert queue.clicks == [(7, "127.0.0.1", "", None)]
 
 
 @pytest.mark.parametrize(
@@ -59,7 +78,7 @@ def test_redirects_active_link(fake_request):
 )
 def test_redirect_rejects_unavailable_link(fake_request, urls, status_code, message):
     with pytest.raises(HTTPException) as raised:
-        redirect.redirect_to_url("abc123", fake_request, FakeService(), urls)
+        redirect.redirect_to_url("abc123", fake_request, urls)
 
     assert raised.value.status_code == status_code
     assert raised.value.detail == message

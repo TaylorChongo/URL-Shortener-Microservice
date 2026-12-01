@@ -2,7 +2,6 @@ import secrets
 import string
 from datetime import datetime, timezone
 
-from app.geoip import find_location
 from app.models import URL, User
 from app.repositories import TagRepository, URLRepository, UserRepository
 
@@ -101,11 +100,4 @@ class UrlShortenerService:
         tags = self.tags.get_or_create(tag_names)
         return self.urls.create(
             user_id=user.id, short_code=code, original_url=original_url, tags=tags, details=details
-        )
-
-    def record_visit(self, url_id: int, ip_address: str, user_agent: str, referrer: str | None) -> None:
-        # only the link's id is needed, so a visit from the cache can be recorded without loading the link
-        country, city = find_location(ip_address)
-        self.urls.add_click(
-            url_id, ip_address=ip_address, user_agent=user_agent, referrer=referrer, country=country, city=city
         )

@@ -1,12 +1,12 @@
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 
-from app.dependencies import get_shortener_service, get_url_repository
+from app.dependencies import get_url_repository
 from app.redirect_cache import cache_link, get_cached_link
 from app.repositories import URLRepository
 from app.routers.helpers import visitor_ip
 from app.schemas import ErrorResponse
-from app.services import UrlShortenerService
+from app.tasks import queue_click
 
 # ---------- /{short_code}: the public redirect ----------
 # Registered last in main.py, so it never hides /docs, /health or /api/... addresses.
@@ -21,8 +21,8 @@ redirect_router = APIRouter(tags=["redirect"])
     summary="Redirect to the original URL",
     description=(
         "Public, no login. Looks up the short code (or custom alias) in the Redis cache first, then in "
-        "the database (and caches it), records the visit and redirects "
-        "to the original URL. Open the short link in your browser's address bar to test it: "
+        "the database (and caches it), queues the visit for the background worker to record, and "
+        "redirects to the original URL. Open the short link in your browser's address bar to test it: "
         "Swagger's 'Try it out' cannot follow redirects to other websites."
     ),
     responses={
@@ -34,7 +34,6 @@ redirect_router = APIRouter(tags=["redirect"])
 def redirect_to_url(
     code: str,
     request: Request,
-    service: UrlShortenerService = Depends(get_shortener_service),
     urls: URLRepository = Depends(get_url_repository),
 ) -> RedirectResponse:
     # 1. Redis first: only working links are in the cache, so a hit can redirect straight away
@@ -61,7 +60,9 @@ def redirect_to_url(
         url_id = url.id
         original_url = url.original_url
 
-    service.record_visit(
+    # 4. Write-behind: the visit is queued for the worker, so the redirect never
+    #    waits for the click row, the counter update or the IP location lookup
+    queue_click(
         url_id,
         ip_address=visitor_ip(request),
         user_agent=request.headers.get("user-agent", ""),
