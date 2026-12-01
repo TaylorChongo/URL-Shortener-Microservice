@@ -16,6 +16,15 @@ services:
     ports: !reset []
     restart: unless-stopped
 
+  worker:
+    volumes: !override
+      - ./data:/app/data:ro     # code stays baked into the image
+    restart: unless-stopped
+
+  beat:
+    volumes: !override []
+    restart: unless-stopped
+
   db:
     ports: !reset []
     restart: unless-stopped

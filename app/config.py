@@ -6,6 +6,10 @@ BASE_URL = config("BASE_URL", default="http://127.0.0.1:8000")
 DATABASE_URL = config("DATABASE_URL")
 # the default is for running on the laptop; Docker sets redis://redis:6379/0
 REDIS_URL = config("REDIS_URL", default="redis://127.0.0.1:6380/0")
+# Celery: the same Redis server carries the task queue. Database 0 is the app's
+# (cache, logout list), database 1 carries task messages, database 2 task results.
+CELERY_BROKER_URL = config("CELERY_BROKER_URL", default="redis://127.0.0.1:6380/1")
+CELERY_RESULT_BACKEND = config("CELERY_RESULT_BACKEND", default="redis://127.0.0.1:6380/2")
 # how long a short link stays in the Redis redirect cache (at most; less if the link expires sooner)
 REDIRECT_CACHE_SECONDS = config("REDIRECT_CACHE_SECONDS", default=3600, cast=int)
 GEOIP_DATABASE_PATH = config("GEOIP_DATABASE_PATH", default="data/dbip-city-lite.mmdb")
