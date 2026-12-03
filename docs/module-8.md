@@ -364,6 +364,96 @@ docker compose logs api --tail 5
 
 ---
 
+## Demo with Swagger and the terminal
+
+The same walkthrough without PowerShell scripts: **Swagger** for API calls, the
+**browser address bar** for redirects (Swagger can't follow a redirect to another
+website), and the **terminal** only for `docker compose` commands.
+
+Open Swagger at **http://127.0.0.1:8000/docs**.
+
+**0. Start (terminal)**
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+Expect: 5 containers running: `api`, `worker`, `beat`, `redis`, `db`.
+
+**1. Register, log in, create a link (Swagger)**
+
+1. `POST /api/v1/auth/register`: Try it out, enter an email and password, Execute.
+2. Click **Authorize** (the lock button at the top). Type the email in the username
+   box, plus the password, then Authorize.
+3. `POST /api/v1/urls` with this body. Set `expires_at` to the current **UTC**
+   time + 2 minutes (run `docker compose exec api date -u` to see the UTC time):
+
+   ```json
+   { "url": "https://www.python.org", "expires_at": "2026-12-03T10:30:00Z" }
+   ```
+
+4. Copy the `short_code` from the response. It's called `<code>` below.
+
+**2. Cache (browser + terminal)**
+
+- Open `http://127.0.0.1:8000/<code>` in the browser. You land on python.org.
+- Terminal:
+
+  ```bash
+  docker compose exec redis redis-cli GET "url:<code>"
+  ```
+
+  Expect: `{"id": ..., "original_url": "https://www.python.org"}`
+
+**3. Cache invalidation (Swagger + terminal)**
+
+- `PUT /api/v1/urls/{short_code}`: change the `title`, Execute.
+- Run the same `redis-cli GET` again. Expect `(nil)`: the key was deleted.
+
+**4. Write-behind clicks (browser + terminal)**
+
+- Refresh the short link 2 or 3 times in the browser.
+- Terminal:
+
+  ```bash
+  docker compose logs worker --tail 5
+  ```
+
+  Expect: `"Recorded click on link ..."` lines.
+
+**5. Security warning log (Swagger + terminal)**
+
+- Click **Authorize**, then **Logout**, so you have no token.
+- Call `GET /api/v1/urls` and you get `401`.
+- Terminal:
+
+  ```bash
+  docker compose logs api --tail 3
+  ```
+
+  Expect: `"level": "WARNING"`, `"security event: request refused"`, `"status_code": 401`.
+
+**6. Nightly job (browser + terminal)**, once the 2 minutes have passed
+
+- Open the short link in the browser. Expect an "expired" error (410).
+- Terminal:
+
+  ```bash
+  docker compose exec worker python -c "from app.tasks import archive_expired_urls; print(archive_expired_urls.apply().get())"
+  ```
+
+  Expect: a number of at least `1`.
+
+**7. Health (Swagger + terminal)**
+
+- `GET /health` in Swagger. Expect `200`, `"status": "ok"`.
+- Terminal: `docker compose stop redis`
+- `GET /health` again. Expect `503`, `"redis": "error"`.
+- Terminal: `docker compose start redis`
+
+---
+
 ## Where everything lives (quick map)
 
 | Piece | File |
