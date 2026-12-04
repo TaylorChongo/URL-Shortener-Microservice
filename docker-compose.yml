@@ -11,6 +11,7 @@ services:
       REDIS_URL: redis://redis:6379/0   # "redis" = the service name below
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
+      PREVIEW_SERVICE_URL: http://preview:8000   # "preview" = the service name below
       WATCHFILES_FORCE_POLLING: "true"
     volumes:
       - ./app:/app/app

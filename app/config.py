@@ -13,6 +13,9 @@ CELERY_RESULT_BACKEND = config("CELERY_RESULT_BACKEND", default="redis://127.0.0
 # how long a short link stays in the Redis redirect cache (at most; less if the link expires sooner)
 REDIRECT_CACHE_SECONDS = config("REDIRECT_CACHE_SECONDS", default=3600, cast=int)
 GEOIP_DATABASE_PATH = config("GEOIP_DATABASE_PATH", default="data/dbip-city-lite.mmdb")
+# where the URL preview service lives. The default is for running on the laptop;
+# Docker sets http://preview:8000 ("preview" = the service name in docker-compose.yml)
+PREVIEW_SERVICE_URL = config("PREVIEW_SERVICE_URL", default="http://127.0.0.1:8001")
 
 # JWT: no default for the secret on purpose, the app refuses to start without one
 JWT_SECRET_KEY = config("JWT_SECRET_KEY")
