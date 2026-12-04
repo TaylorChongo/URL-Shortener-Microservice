@@ -179,6 +179,20 @@ class URLRepository:
         forget_link(old_codes)
         return url
 
+    def save_preview(self, url_id: int, preview: dict) -> None:
+        """Fill title, description and favicon from the preview, but only the ones the user left empty."""
+        url = self.db.get(URL, url_id, with_for_update=True)  # lock: the owner may be editing it right now
+        if url is None:
+            return  # the link was deleted before the preview arrived
+
+        # the longest value each column accepts (see models.py); websites can send longer ones
+        max_lengths = {"title": 255, "description": 500, "favicon": 2048}
+        for field_name, max_length in max_lengths.items():
+            value = preview.get(field_name)
+            if value and getattr(url, field_name) is None:
+                setattr(url, field_name, value[:max_length])
+        self.db.commit()
+
     def delete(self, url: URL) -> None:
         old_codes = [url.short_code, url.custom_alias]
         self.db.delete(url)

@@ -8,6 +8,7 @@ from sqlalchemy.exc import OperationalError
 from app.celery_app import celery_app
 from app.database import SessionLocal
 from app.geoip import find_location
+from app.preview_client import fetch_preview
 from app.repositories import URLRepository
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,39 @@ def record_click(
         )
 
     logger.info("Recorded click on link %s (task %s)", url_id, self.request.id)
+
+
+@celery_app.task(
+    bind=True,
+    name="app.tasks.fetch_link_preview",
+    autoretry_for=(OperationalError,),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    retry_jitter=True,
+    max_retries=5,
+)
+def fetch_link_preview(self: Task, url_id: int, original_url: str) -> None:
+    """Ask the preview service about a new link and save the answer.
+
+    Runs in the worker, so creating a link never waits for a slow website.
+    """
+    preview = fetch_preview(original_url)
+    if preview is None:
+        return  # fetch_preview already logged why; the link simply has no preview
+
+    with SessionLocal() as session:
+        urls = URLRepository(session)
+        urls.save_preview(url_id, preview)
+
+    logger.info("Saved preview for link %s (task %s)", url_id, self.request.id)
+
+
+def queue_preview(url_id: int, original_url: str) -> None:
+    """Send a new link to the worker for its preview. Fail open, like queue_click."""
+    try:
+        fetch_link_preview.delay(url_id, original_url=original_url)
+    except (redis.RedisError, CeleryOperationalError) as error:
+        logger.warning("No preview for link %s, Redis is down: %s", url_id, error)
 
 
 def queue_click(url_id: int, ip_address: str, user_agent: str, referrer: str | None) -> None:

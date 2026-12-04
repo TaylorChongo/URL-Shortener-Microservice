@@ -22,6 +22,7 @@ from app.routers.helpers import (
     to_url_response,
 )
 from app.schemas import ErrorResponse, ShortenRequest, URLResponse, URLUpdate, ValidationErrorResponse
+from app.tasks import queue_preview
 from app.services import (
     AliasTakenError,
     DuplicateURLError,
@@ -75,6 +76,9 @@ def create_short_url(
     except IntegrityError as error:
         # two requests at the same moment: the database rule refused the second one
         raise_conflict_from_database(error)
+
+    # the worker fetches the page's title, description and favicon in the background
+    queue_preview(url.id, url.original_url)
     return to_url_response(url)
 
 
