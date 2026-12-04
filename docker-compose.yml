@@ -57,6 +57,16 @@ services:
       redis:
         condition: service_healthy
 
+  preview:
+    build: ./preview_service   # its own folder, its own Dockerfile, its own image
+    command: fastapi dev main.py --host 0.0.0.0 --port 8000
+    ports:
+      - "8001:8000"            # try it at http://localhost:8001/docs
+    environment:
+      WATCHFILES_FORCE_POLLING: "true"
+    volumes:
+      - ./preview_service:/app   # dev: code changes reload without a rebuild
+
   redis:
     image: redis:8-alpine #official redis 8 in a small image
     # appendonly: write every change to a file on disk, so the logout list survives a restart

@@ -1,0 +1,3 @@
+fastapi[standard]==0.162.0 # web framework (same version as the main app)
+httpx==0.28.1 # visits the web pages
+beautifulsoup4==4.13.4 # reads the HTML (imported as "bs4")
