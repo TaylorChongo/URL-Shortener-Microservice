@@ -34,6 +34,7 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       PREVIEW_SERVICE_URL: http://preview:8000   # the worker is the one that calls the preview service
+      REDIS_URL: redis://redis:6379/0            # the circuit breaker keeps its counts here
     volumes:
       - ./app:/app/app           # dev: code is shared, the worker reloads code on restart
       - ./data:/app/data:ro      # the IP location file (used when a click is recorded)
