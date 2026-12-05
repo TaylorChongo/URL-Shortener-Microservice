@@ -8,7 +8,7 @@ from sqlalchemy.exc import OperationalError
 from app.celery_app import celery_app
 from app.database import SessionLocal
 from app.geoip import find_location
-from app.preview_client import fetch_preview
+from app.preview_client import PreviewUnavailable, fetch_preview
 from app.repositories import URLRepository
 
 logger = logging.getLogger(__name__)
@@ -73,6 +73,10 @@ def record_click(
     logger.info("Recorded click on link %s (task %s)", url_id, self.request.id)
 
 
+# how many extra tries a preview gets after the first one fails
+PREVIEW_MAX_RETRIES = 3
+
+
 @celery_app.task(
     bind=True,
     name="app.tasks.fetch_link_preview",
@@ -86,8 +90,20 @@ def fetch_link_preview(self: Task, url_id: int, original_url: str) -> None:
     """Ask the preview service about a new link and save the answer.
 
     Runs in the worker, so creating a link never waits for a slow website.
+    Temporary failures are tried again after 2, 4 and 8 seconds, then we give up.
     """
-    preview = fetch_preview(original_url)
+    try:
+        preview = fetch_preview(original_url)
+    except PreviewUnavailable as error:
+        if self.request.retries >= PREVIEW_MAX_RETRIES:
+            # give up gracefully: the link works fine, it just has no preview
+            logger.warning("Gave up on the preview for link %s after %d retries: %s", url_id, PREVIEW_MAX_RETRIES, error)
+            return
+        wait_seconds = 2 ** (self.request.retries + 1)  # retries 0, 1, 2 -> wait 2, 4, 8 seconds
+        logger.info("Preview for link %s failed (%s), trying again in %ds", url_id, error, wait_seconds)
+        # back in the queue with a timer: the worker is free to do other work while it waits
+        raise self.retry(countdown=wait_seconds)
+
     if preview is None:
         return  # fetch_preview already logged why; the link simply has no preview
 
