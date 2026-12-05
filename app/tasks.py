@@ -8,7 +8,8 @@ from sqlalchemy.exc import OperationalError
 from app.celery_app import celery_app
 from app.database import SessionLocal
 from app.geoip import find_location
-from app.preview_client import PreviewUnavailable, fetch_preview
+from app import circuit_breaker
+from app.preview_client import PreviewUnavailable, WebsiteDown, fetch_preview
 from app.repositories import URLRepository
 
 logger = logging.getLogger(__name__)
@@ -91,10 +92,18 @@ def fetch_link_preview(self: Task, url_id: int, original_url: str) -> None:
 
     Runs in the worker, so creating a link never waits for a slow website.
     Temporary failures are tried again after 2, 4 and 8 seconds, then we give up.
+    A website that keeps failing trips its circuit breaker, and we stop calling it for a while.
     """
+    if circuit_breaker.is_open(original_url):
+        logger.info("Skipped the preview for link %s: circuit breaker open for %s", url_id, circuit_breaker.domain_of(original_url))
+        return  # no call and no retry; the link simply has no preview
+
     try:
         preview = fetch_preview(original_url)
     except PreviewUnavailable as error:
+        if isinstance(error, WebsiteDown):
+            circuit_breaker.record_failure(original_url)  # only the website's own failures count
+
         if self.request.retries >= PREVIEW_MAX_RETRIES:
             # give up gracefully: the link works fine, it just has no preview
             logger.warning("Gave up on the preview for link %s after %d retries: %s", url_id, PREVIEW_MAX_RETRIES, error)
@@ -106,6 +115,8 @@ def fetch_link_preview(self: Task, url_id: int, original_url: str) -> None:
 
     if preview is None:
         return  # fetch_preview already logged why; the link simply has no preview
+
+    circuit_breaker.record_success(original_url)  # the website answered: back to normal
 
     with SessionLocal() as session:
         urls = URLRepository(session)

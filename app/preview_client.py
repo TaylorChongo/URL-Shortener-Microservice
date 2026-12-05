@@ -15,6 +15,10 @@ class PreviewUnavailable(Exception):
     """A failure that may be temporary, so it is worth trying again later."""
 
 
+class WebsiteDown(PreviewUnavailable):
+    """The website itself failed (the preview service answered 502). Counts for the circuit breaker."""
+
+
 def fetch_preview(url: str) -> dict | None:
     """Ask the preview service for a page's title, description and favicon.
 
@@ -32,8 +36,11 @@ def fetch_preview(url: str) -> dict | None:
         # no answer at all: the preview service is down, restarting or too slow
         raise PreviewUnavailable(f"preview service unreachable: {error}")
 
+    if response.status_code == 502:
+        raise WebsiteDown("the website did not answer (preview service answered 502)")
+
     if response.status_code >= 500:
-        # 502 = the website was down; 500/503 = the preview service itself had trouble
+        # 500/503 = the preview service itself had trouble, not the website
         raise PreviewUnavailable(f"preview service answered {response.status_code}")
 
     if response.status_code != 200:
