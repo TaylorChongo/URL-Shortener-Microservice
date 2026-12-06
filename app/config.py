@@ -1,4 +1,4 @@
-from decouple import config
+from decouple import Csv, config
 
 APP_ENV = config("APP_ENV", default="development")
 DEBUG = config("DEBUG", default=False, cast=bool)
@@ -16,6 +16,9 @@ GEOIP_DATABASE_PATH = config("GEOIP_DATABASE_PATH", default="data/dbip-city-lite
 # where the URL preview service lives. The default is for running on the laptop;
 # Docker sets http://preview:8000 ("preview" = the service name in docker-compose.yml)
 PREVIEW_SERVICE_URL = config("PREVIEW_SERVICE_URL", default="http://127.0.0.1:8001")
+# CORS: the websites (frontends) whose browser code may call this API, comma separated.
+# The defaults are the usual React dev servers (Create React App: 3000, Vite: 5173).
+CORS_ORIGINS = config("CORS_ORIGINS", default="http://localhost:3000,http://localhost:5173", cast=Csv())
 
 # JWT: no default for the secret on purpose, the app refuses to start without one
 JWT_SECRET_KEY = config("JWT_SECRET_KEY")

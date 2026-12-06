@@ -1,11 +1,12 @@
 import redis
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from slowapi.errors import RateLimitExceeded
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.config import DEBUG
+from app.config import CORS_ORIGINS, DEBUG
 from app.errors import (
     http_exception_handler,
     rate_limit_handler,
@@ -34,6 +35,15 @@ def create_app() -> FastAPI:
         debug=DEBUG,
     )
     app.add_middleware(BaseHTTPMiddleware, dispatch=log_requests)
+    # CORS: lets a frontend on another address (e.g. React on localhost:5173) call this API from the browser.
+    # Added last, so it runs first: it answers the browser's "may I?" (OPTIONS) question before anything else.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Authorization", "Content-Type"],  # the JWT travels in Authorization
+        allow_credentials=False,  # we use Bearer tokens, not cookies
+    )
 
     app.add_exception_handler(StarletteHTTPException, http_exception_handler)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
