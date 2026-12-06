@@ -6,6 +6,8 @@ A REST API that turns long URLs into short codes and redirects short codes back 
 
 **Module 8** prepares it for traffic: **Redis** caching for redirects, **Celery** workers recording visits in the background (write-behind), a **nightly cleanup** of expired links, and **structured JSON logging**.
 
+**Module 9** adds a second service: a separate **URL preview service** that visits a link's page and reads its title, description and favicon. The main app calls it over **HTTP** (httpx) from a background worker, **retries with exponential backoff** when it fails, and stops calling websites that keep failing with a **circuit breaker**. **CORS** lets a browser frontend (e.g. React) call the API.
+
 It is built with **FastAPI**, stores data in **PostgreSQL** through the **SQLAlchemy 2.x ORM**, manages the schema with **Alembic** migrations, and runs with **Docker Compose**. Interactive **Swagger** documentation is generated automatically.
 
 ```
@@ -25,15 +27,16 @@ GET  /api/v1/analytics/aB3xY9   (premium)                                       
 3. [Architecture](#architecture)
 4. [Security and access control (module 7)](#security-and-access-control-module-7)
 5. [Redis, caching and background workers (module 8)](#redis-caching-and-background-workers-module-8)
-6. [Database and ORM](#database-and-orm)
-7. [Project structure](#project-structure)
-8. [Configuration](#configuration)
-9. [Running the project](#running-the-project)
-10. [Running tests](#running-tests)
-11. [API reference](#api-reference)
-12. [Demo walkthrough](#demo-walkthrough)
-13. [Design decisions](#design-decisions)
-14. [Known limitations](#known-limitations)
+6. [Microservices: the URL preview service (module 9)](#microservices-the-url-preview-service-module-9)
+7. [Database and ORM](#database-and-orm)
+8. [Project structure](#project-structure)
+9. [Configuration](#configuration)
+10. [Running the project](#running-the-project)
+11. [Running tests](#running-tests)
+12. [API reference](#api-reference)
+13. [Demo walkthrough](#demo-walkthrough)
+14. [Design decisions](#design-decisions)
+15. [Known limitations](#known-limitations)
 
 ---
 
@@ -50,8 +53,10 @@ GET  /api/v1/analytics/aB3xY9   (premium)                                       
 | psycopg 3 | PostgreSQL driver |
 | PyJWT | Creates and checks the JWT access and refresh tokens |
 | pwdlib + bcrypt | Password hashing |
-| slowapi | Rate limiting on the login endpoint |
-| Celery | Background workers (async click tracking) and the nightly scheduler (Beat), with Redis as the broker |
+| slowapi | Rate limiting on the login endpoint (counts shared in Redis) |
+| Celery | Background workers (async click tracking, link previews) and the nightly scheduler (Beat), with Redis as the broker |
+| httpx | HTTP client: the main app calls the preview service, the preview service fetches web pages |
+| Beautiful Soup 4 | Reads a page's HTML in the preview service (title, description, favicon) |
 | maxminddb + DB-IP City Lite | Offline IP → country and city lookup for visits |
 | python-decouple | Reads configuration from environment variables / `.env` |
 | Gunicorn + Uvicorn workers | Production server with several worker processes |
@@ -92,7 +97,45 @@ The labs are written for Flask (module 5) and Django REST Framework (modules 6�
 
 ## Architecture
 
-### Overview
+### Services
+
+The system is made of small services, each in its own container, that talk only over the network:
+
+```mermaid
+flowchart LR
+    client["Client<br/>browser · React · Swagger · curl"]
+    site["Websites<br/>(the long URLs)"]
+
+    subgraph compose["Docker Compose network"]
+        api["api<br/>FastAPI · /api/v1/... · /{code}<br/>port 8000"]
+        worker["worker<br/>Celery tasks:<br/>record_click · fetch_link_preview"]
+        beat["beat<br/>nightly schedule"]
+        preview["preview<br/>URL preview service (FastAPI)<br/>GET /preview?url=..."]
+        redis[("redis<br/>db 0: cache · logout list ·<br/>rate limits · circuit breaker<br/>db 1: task queue")]
+        db[("db<br/>PostgreSQL")]
+    end
+
+    client -->|"HTTP (CORS)"| api
+    api --> db
+    api -->|"cache, logout list, rate limits"| redis
+    api -->|"queue tasks"| redis
+    beat -->|"queue nightly task"| redis
+    redis -->|"tasks"| worker
+    worker --> db
+    worker -->|"circuit breaker"| redis
+    worker -->|"HTTP + timeout + retries"| preview
+    preview -->|"HTTP"| site
+```
+
+| Service | Owns | Talks to |
+|---|---|---|
+| `api` | the public API and redirects | Postgres, Redis |
+| `worker` | slow work outside requests (visits, previews) | Postgres, Redis, **preview over HTTP** |
+| `beat` | the clock for scheduled tasks | Redis |
+| `preview` | reading web pages | the websites only: no database, no Redis, no shared code |
+| `redis`, `db` | data | — |
+
+### Inside the api container
 
 ```mermaid
 flowchart LR
@@ -183,7 +226,10 @@ docker-compose.yml
  │     ├── queues read from Redis db 1, connects to the same database as the API
  │     └── ./data is shared read-only (the IP location file, used when a click is recorded)
  ├── beat  (built from Dockerfile)   fires the scheduled tasks (nightly archive, 3:00 AM UTC)
- ├── redis (redis:8-alpine)          caches redirects, the logout list, and carries the task queue
+ ├── preview (built from preview_service/Dockerfile)   port 8001 → your PC (development only)
+ │     └── its own image, packages and code; reached by the others at http://preview:8000
+ ├── redis (redis:8-alpine)          caches redirects, the logout list, rate limits, circuit
+ │                                   breakers, and carries the task queue
  └── db   (postgres:18-alpine)       port 5433 → your PC (development only, hidden in production)
        └── named volume "postgres-data"   data survives restarts
 ```
@@ -246,7 +292,7 @@ Then an admin can change other users with `PATCH /api/v1/admin/users/{user_id}` 
 ```json
 {"status_code": 429, "message": "Too many attempts (5 per 1 minute): try again in a minute"}
 ```
-with a `Retry-After: 60` header. Counts are kept in memory (see [Known limitations](#known-limitations)).
+with a `Retry-After: 60` header. In Docker the counts live in **Redis** (`RATE_LIMIT_STORAGE_URL`), so every worker and every api container shares one count per visitor, and a restart doesn't reset it. If Redis is down, the limiter falls back to counting in memory instead of breaking login. Tests and the laptop use `memory://`.
 
 ### Secure password storage
 
@@ -289,6 +335,9 @@ App keys:
 |---|---|---|---|
 | `url:<code>` | `{"id": 7, "original_url": "https://..."}` | at most `REDIRECT_CACHE_SECONDS` (1 hour), never past the link's `expires_at` | the redirect cache |
 | `revoked:<jti>` | `1` | until the token would expire | logout (see JWT authentication) |
+| `LIMITS:LIMITER/<ip>/<path>/...` | attempt count | one rate-limit window (a minute) | login and register rate limit |
+| `breaker:failures:<domain>` | failures in a row | 10 minutes after the last failure | circuit breaker (module 9) |
+| `breaker:open:<domain>` | `1` | 5 minutes, then the breaker half-opens | circuit breaker (module 9) |
 
 ### Redirect cache (cache-aside)
 
@@ -338,6 +387,118 @@ Every log line (API, worker, request middleware, error handlers) is one JSON obj
 
 - **Security warnings** (401, 403, 429) and **5xx errors** are logged at `WARNING` / `ERROR` with the visitor's address and the path.
 - Request logs carry method, path, status, duration in ms and client IP on every line.
+
+---
+
+## Microservices: the URL preview service (module 9)
+
+> A **step-by-step testing guide** for this section lives in [docs/module-9.md](docs/module-9.md).
+
+When a link is created, its `title`, `description` and `favicon` are filled in from the destination page, like the preview card a chat app shows for a pasted link. Reading other people's web pages is slow and unpredictable, so it is done by a **separate service** that the main app only reaches over HTTP.
+
+### The preview service
+
+[preview_service/](preview_service/) is a small, independent FastAPI app with its own `requirements.txt`, `Dockerfile` and container. It has no database, no Redis and no code shared with the main app.
+
+```
+GET http://preview:8000/preview?url=https://github.com
+→ 200 {"title": "GitHub · ...", "description": "Join the world's ...", "favicon": "https://github.githubassets.com/favicons/favicon.png"}
+```
+
+| Answer | When |
+|---|---|
+| **200** | the page was read; missing fields are `null`, a missing icon defaults to `<site>/favicon.ico`, relative icon paths are made absolute |
+| **502** | the website was down, too slow (5 s), or answered with an error page |
+| **422** | `url` is not a web address |
+
+In development you can try it directly at http://localhost:8001/docs. In production its port is not published: only the api and worker reach it, inside the Docker network.
+
+### How the main app uses it
+
+```
+POST /api/v1/urls → api saves the link → queues fetch_link_preview → 201 (title: null)
+                                               │
+              worker ── circuit breaker open? ─┤ yes → skip, no preview
+                                               │ no
+                     GET http://preview:8000/preview?url=...  (timeout 8 s)
+                                               │
+                     200 → save the fields the user left empty
+                     422 → no preview (retrying can't help)
+                     502 / service down → retry in 2 s, 4 s, 8 s, then give up
+```
+
+- **Background, not in the request** ([app/tasks.py](app/tasks.py) `fetch_link_preview`): creating a link never waits for a slow website. The preview appears about a second later. Same write-behind pattern as click tracking.
+- **The user's own values win** ([app/repositories.py](app/repositories.py) `save_preview`): only empty fields are filled, values are cut to the column sizes, and a link deleted in the meantime is skipped.
+- **The setting `PREVIEW_SERVICE_URL`** tells the app where the service lives: `http://preview:8000` in Docker, `http://127.0.0.1:8001` on the laptop. The code never hardcodes an address.
+- **Fail open:** if Redis (the queue) is down when the link is created, the link is still created, just without a preview.
+
+### Retries with exponential backoff
+
+[app/preview_client.py](app/preview_client.py) sorts failures into two kinds:
+
+| Failure | Raised / returned | Retried? |
+|---|---|---|
+| preview service unreachable or too slow | `PreviewUnavailable` | yes |
+| preview service answers 5xx | `PreviewUnavailable` | yes |
+| the **website** is down (502) | `WebsiteDown` (a kind of `PreviewUnavailable`) | yes, and it counts for the circuit breaker |
+| 422, not a web address | `None` | no, it can never work |
+
+The task retries with `self.retry(countdown=2 ** (retries + 1))`: **2 s, 4 s, 8 s**, then logs a warning and gives up (`PREVIEW_MAX_RETRIES = 3`). Celery puts the task back in the queue with a timer, so the worker is free to record visits while it waits; a `time.sleep()` loop would block one of its two slots.
+
+### Circuit breaker (bonus)
+
+[app/circuit_breaker.py](app/circuit_breaker.py): one breaker **per website (domain)**, stored in Redis so every worker sees the same one.
+
+| State | When | What the task does |
+|---|---|---|
+| 🟢 closed | normal | calls the website, counts its failures |
+| 🔴 open | **5 failures in a row** for that domain | skips it for **5 minutes**: no call, no retry |
+| 🟡 half-open | the 5 minutes are up | lets one call through: success closes the breaker, one more failure trips it again at once |
+
+- Only the **website's own** failures (502) count. If the preview **service** is down, that's not `github.com`'s fault.
+- One broken website never stops previews for the others.
+- The "5 minutes" is just a Redis TTL on `breaker:open:<domain>`. The failure count outlives it (10 minutes), which is what makes the half-open test call trip the breaker again on failure.
+- If Redis is down, the breaker lets every call through (fail open).
+
+### API gateway concepts: versioning and CORS
+
+**Versioning.** Every API route lives under `/api/v1/...` (`API_PREFIX` on each router). A `v2` can later sit next to it without breaking clients, and an API gateway or reverse proxy can route on the prefix. Short links stay at the root (`/{code}`) so they are as short as possible.
+
+**CORS.** A browser blocks a page on one address (e.g. a React app on `http://localhost:5173`) from reading answers from another address (our API on `:8000`) unless the API says that origin is allowed. [app/main.py](app/main.py) adds FastAPI's `CORSMiddleware`:
+
+| Setting | Value | Why |
+|---|---|---|
+| `allow_origins` | `CORS_ORIGINS` (default `http://localhost:3000,http://localhost:5173`) | only known frontends; in production set the real frontend address, never `*` |
+| `allow_methods` | `GET, POST, PUT, PATCH, DELETE` | the methods the API uses |
+| `allow_headers` | `Authorization, Content-Type` | the JWT travels in `Authorization`, bodies are JSON |
+| `allow_credentials` | `False` | we use Bearer tokens, not cookies |
+
+Before a `POST` with an `Authorization` header, the browser first sends a **preflight** `OPTIONS` request ("may I?"). The middleware answers it before any route runs:
+
+```bash
+curl -i -X OPTIONS http://localhost:8000/api/v1/urls \
+  -H "Origin: http://localhost:5173" \
+  -H "Access-Control-Request-Method: POST" \
+  -H "Access-Control-Request-Headers: authorization,content-type"
+# → 200 with  access-control-allow-origin: http://localhost:5173
+# an origin not in the list → 400, no access-control-allow-origin header
+```
+
+A React frontend then calls the API normally:
+
+```js
+const response = await fetch("http://localhost:8000/api/v1/urls", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${accessToken}`,
+  },
+  body: JSON.stringify({ url: "https://github.com" }),
+});
+const link = await response.json(); // link.short_url
+```
+
+CORS only matters to browsers. curl, Postman, other servers and the preview call between our own containers are not affected by it.
 
 ---
 
@@ -546,14 +707,16 @@ url-shortener-microservice/
 │   ├── security.py         # password hashing, JWT create/read
 │   ├── services.py         # UrlShortenerService, tier limits
 │   ├── celery_app.py       # Celery app + the nightly beat schedule
-│   ├── tasks.py            # background tasks: record_click, archive_expired_urls
-│   ├── redis_client.py     # shared Redis client (cache, logout list)
+│   ├── tasks.py            # background tasks: record_click, fetch_link_preview, archive_expired_urls
+│   ├── preview_client.py   # calls the preview service over HTTP (timeout, failure kinds)
+│   ├── circuit_breaker.py  # per-domain circuit breaker, kept in Redis
+│   ├── redis_client.py     # shared Redis client (cache, logout list, circuit breaker)
 │   ├── redirect_cache.py   # the url:<code> cache helpers
 │   ├── logging_config.py   # the JSON log formatter
 │   ├── geoip.py            # find_location(ip) → (country, city)
 │   ├── schemas.py          # Pydantic models, SafeHttpUrl (URL checks)
 │   ├── dependencies.py     # repositories, get_current_user (JWT), require_premium, require_admin
-│   ├── rate_limit.py       # slowapi limiter
+│   ├── rate_limit.py       # slowapi limiter (counts in Redis or memory)
 │   ├── routers/            # every endpoint, one file per topic
 │   │   ├── auth.py         # /api/v1/auth: register, login (rate limited), refresh
 │   │   ├── urls.py         # /api/v1/urls: create, list (?tag=), get, update, delete
@@ -564,6 +727,12 @@ url-shortener-microservice/
 │   ├── manage.py           # python -m app.manage set-tier <email> <tier>
 │   ├── errors.py           # global exception handlers (incl. 429)
 │   └── middleware.py       # request logging middleware
+├── preview_service/        # module 9: the separate URL preview service
+│   ├── main.py             # GET /preview?url=... → title, description, favicon
+│   ├── requirements.txt    # its own packages (fastapi, httpx, beautifulsoup4)
+│   └── Dockerfile          # its own image
+├── tests/                  # pytest: auth, redirect, repositories, preview service, retries, circuit breaker
+├── docs/                   # step-by-step testing guides (module 8, module 9)
 ├── alembic/
 │   ├── env.py              # reads DATABASE_URL, targets Base.metadata
 │   └── versions/           # the 9 migrations
@@ -572,11 +741,12 @@ url-shortener-microservice/
 ├── data/                   # IP location file (not in Git, see "Running the project")
 ├── alembic.ini
 ├── Dockerfile              # multi-stage production image (includes alembic)
-├── docker-compose.yml      # development: app + PostgreSQL + hot reload
-├── docker-compose.prod.yml # production overrides: Gunicorn, 4 workers, no debug, DB not exposed
+├── docker-compose.yml      # development: api, worker, beat, preview, redis, db + hot reload
+├── docker-compose.prod.yml # production overrides: Gunicorn, 4 workers, no debug, DB/Redis/preview not exposed
 ├── .dockerignore
 ├── .env.example            # template for .env
-└── requirements.txt
+├── requirements.txt
+└── requirements-dev.txt    # + pytest and the preview service's packages (for its tests)
 ```
 
 ### Where to find things
@@ -593,6 +763,11 @@ url-shortener-microservice/
 | Free tier limits (10 active links, no custom alias) | [app/services.py](app/services.py) `check_can_add_active_link`, `check_can_use_alias` |
 | Short codes, duplicate check | [app/services.py](app/services.py) `UrlShortenerService` |
 | Recording a visit (in the background) | [app/tasks.py](app/tasks.py) `record_click` |
+| The preview service | [preview_service/main.py](preview_service/main.py) |
+| Calling the preview service, failure kinds | [app/preview_client.py](app/preview_client.py) |
+| Fetching and saving a preview, retries with backoff | [app/tasks.py](app/tasks.py) `fetch_link_preview`, [app/repositories.py](app/repositories.py) `save_preview` |
+| Circuit breaker | [app/circuit_breaker.py](app/circuit_breaker.py) |
+| CORS | [app/main.py](app/main.py) `CORSMiddleware`, origins in [app/config.py](app/config.py) |
 | Unsafe URL checks | [app/schemas.py](app/schemas.py) `SafeHttpUrl` |
 | Stats and premium analytics | [app/routers/stats.py](app/routers/stats.py) |
 | Admin endpoints | [app/routers/admin.py](app/routers/admin.py) |
@@ -634,6 +809,9 @@ All settings come from environment variables. Locally they are read from a `.env
 | `ACCESS_TOKEN_MINUTES` | `30` | Access token lifetime |
 | `REFRESH_TOKEN_DAYS` | `7` | Refresh token lifetime |
 | `LOGIN_RATE_LIMIT` | `5/minute` | Login and registration attempts allowed per visitor address |
+| `RATE_LIMIT_STORAGE_URL` | `memory://` | Where rate-limit counts live. Docker Compose sets `redis://redis:6379/0` so all workers share them |
+| `PREVIEW_SERVICE_URL` | `http://127.0.0.1:8001` | Where the URL preview service is. Docker Compose sets `http://preview:8000` for the api and the worker |
+| `CORS_ORIGINS` | `http://localhost:3000,http://localhost:5173` | Comma-separated browser origins (frontends) allowed to call the API |
 | `GEOIP_DATABASE_PATH` | `data/dbip-city-lite.mmdb` | Optional. Where the IP location file is. If the file is missing, the app still runs and logs a warning; country and city stay empty. |
 
 `.env` is listed in `.gitignore`, so real secrets are never committed. Only `.env.example` is in the repository.
@@ -688,7 +866,7 @@ IP Geolocation by [DB-IP](https://db-ip.com), licensed under [CC BY 4.0](https:/
 docker compose up --build -d
 docker compose ps
 ```
-Expected: `db` and `redis` are `(healthy)` and `api`, `worker` and `beat` are `Up`. `worker` handles the click queue; `beat` fires the nightly schedule (both wait for a healthy Redis).
+Expected: 6 containers. `db` and `redis` are `(healthy)` and `api`, `worker`, `beat` and `preview` are `Up`. `worker` handles the click and preview queue; `beat` fires the nightly schedule (both wait for a healthy Redis); `preview` answers at http://localhost:8001/docs.
 
 ### 4. Create the tables (run the migrations)
 ```bash
@@ -742,6 +920,8 @@ Alembic can also run from a local virtual environment (`pip install -r requireme
 ## Running tests
 
 Install the development dependencies with `pip install -r requirements-dev.txt`, then run `python -m pytest`.
+The preview service, retry and circuit breaker tests replace the network, Redis and the database with small fakes,
+so they need no running containers.
 Repository concurrency tests need a dedicated PostgreSQL database set in `TEST_DATABASE_URL`. They create and
 drop a temporary schema there, so do not point this setting at a production database.
 GitHub Actions runs the same test suite on every push and pull request, using a temporary PostgreSQL service.
@@ -796,7 +976,7 @@ Admins can use the `{short_code}` routes on **any** user's link.
 | `url` | yes | safe `http(s)` URL (see [URL input checks](#url-input-checks)); you can't shorten the same URL twice (other users can) |
 | `tags` | no | up to 10, each 1–50 characters; trimmed, lowercased, de-duplicated |
 | `custom_alias` | no | **premium/admin only**; 3–10 letters, digits, `-` or `_`; must not match any short code or alias; `api`, `docs`, `redoc` and `health` are reserved |
-| `title` / `description` / `favicon` | no | max 255 / 500 / 2048 characters |
+| `title` / `description` / `favicon` | no | max 255 / 500 / 2048 characters. Left empty, they are **filled from the page** a moment after creation (see [module 9](#microservices-the-url-preview-service-module-9)) |
 | `expires_at` | no | date and time **in the future** |
 
 `PUT` and `PATCH` behave the same and only change the fields you send:
@@ -1058,7 +1238,7 @@ The spec asks for `PUT`. Both methods change only the fields sent, so existing c
 5 login attempts per minute per address, counting every attempt so a guessing program can't tell which one would have worked. The answer uses the same error format, with `Retry-After`.
 
 **URL checks at the edge.**
-`SafeHttpUrl` validates every long URL before anything else runs, on create and update. Blocking private and local addresses now avoids SSRF problems when module 9 starts fetching pages.
+`SafeHttpUrl` validates every long URL before anything else runs, on create and update. Blocking private and local addresses is the first defence against SSRF now that the preview service fetches pages (see [Known limitations](#known-limitations) for the part still missing).
 
 **Short links at the root, under a versioned API.**
 `/aB3xY9` is as short as possible; the API lives under `/api/v1` so a future `v2` can sit next to it. The redirect router is registered last, and `api`, `docs`, `redoc` and `health` are reserved, so short codes never hide the app's own pages.
@@ -1084,6 +1264,21 @@ Visitors' IPs never leave the server for a location lookup (local DB-IP file, ab
 **bcrypt for passwords.**
 Hashing goes through `pwdlib`. Argon2 was the first choice, but its compiled module was blocked by Windows application control on the development machine, so bcrypt (also a slow, salted password hash; cost 12 ≈ 0.25 s per hash) is used. bcrypt reads at most 72 bytes, so passwords are limited to 8–72 characters.
 
+**Previews in a separate service.**
+Fetching other people's pages is slow and can fail in many ways. In its own container it can't slow down login or redirects, it can be restarted or scaled alone, and it needs no access to the database or secrets. The two apps share no code, only an HTTP contract (`GET /preview?url=` → JSON).
+
+**Previews in the background.**
+Calling the preview service inside `POST /api/v1/urls` would make users wait up to 8 s, and much longer with retries. The Celery task keeps creating a link fast; the preview appears about a second later.
+
+**Celery retries instead of a sleep loop.**
+`self.retry(countdown=...)` re-queues the task with a timer, so a worker slot is never blocked while waiting. Only failures that may be temporary are retried; a 422 is not.
+
+**Circuit breaker per domain, in Redis.**
+Per domain, so one dead website doesn't stop previews for the others. In Redis, so all workers share it, and so "open for 5 minutes" is just a TTL. Only the website's own failures count against it.
+
+**Shared rate-limit counts.**
+With 4 Gunicorn workers, in-memory counts would let a visitor try 4× the limit. Counts in Redis are shared and survive restarts; `in_memory_fallback_enabled` keeps login working if Redis is down.
+
 **Multi-stage Dockerfile.**
 Stage 1 installs the packages into a virtual environment. Stage 2 copies only that environment, `app/` and the Alembic files into a clean `python:3.14-slim` image that runs as a non-root user.
 
@@ -1093,16 +1288,17 @@ Stage 1 installs the packages into a virtual environment. Stage 2 copies only th
 
 - **Logout cancels only the tokens it is given:** tokens from another login (another device) keep working until they expire. There is no "log out everywhere" yet (it could use a per-user token version).
 - **Token checks need Redis:** if Redis is down, the blacklist can't be read, so requests that need a token answer **503** instead of letting a logged-out token through ("fail closed"). `/health` then shows `"redis": "error"`. Redis saves every change to disk (`--appendonly yes` and the `redis-data` volume), so the blacklist survives a restart or a recreated container.
-- **Rate limit counts per worker:** slowapi keeps counts in each process's memory, so with 4 Gunicorn workers the effective limit is up to 5 attempts per minute **per worker**, and counts reset on restart. The limiter could share its counts now that Redis is part of the stack (`storage_uri="redis://..."`). Locally, all requests come from Docker's address, so all local logins share one count.
+- **Rate limits and Docker's address:** locally, all requests come from Docker's network address, so all local logins share one count. If Redis is down, each worker falls back to its own in-memory count until Redis is back.
 - **Visitor IP behind Docker or a proxy:** the app sees the address of whatever is directly in front of it. In local Docker that is the Docker network gateway (e.g. `172.18.0.1`), not the real visitor. Behind a trusted reverse proxy, the real IP would be read from `X-Forwarded-For`. The rate limit uses the same address.
-- **URL checks and DNS:** a normal domain name that points to a private address isn't caught when the link is saved (that would need a DNS lookup). Module 9's preview service should check the resolved address when it fetches a page.
+- **Preview service and internal addresses (SSRF):** links are checked when saved (no private IPs or local names), but the preview service does not yet re-check the **resolved** address when it fetches a page, and it follows redirects. So a public domain that points to (or redirects to) a private address could make it fetch from inside the network. It holds no secrets and only returns a title, description and icon, which limits the damage. The fix: resolve the host, refuse private addresses, and check every redirect hop before following it.
 - **Tier changes don't touch existing links:** a user moved from premium back to free keeps their aliases and active links; the limits only apply to new actions.
 - **Location data:** the IP location file must be downloaded separately and refreshed monthly; city results are approximate, and private IPs (all local tests) are "Unknown".
-- **Not filled automatically:** `title`, `description` and `favicon` would need the target page to be fetched (module 9); the owner can set them.
+- **Previews only on create:** `title`, `description` and `favicon` are fetched once, when the link is created. Changing a link's URL later doesn't fetch a new preview, and a preview that gave up (website down for all 4 tries, or breaker open) is not tried again.
+- **Pages that need a browser:** the preview service reads the HTML the server sends. Pages that build their content with JavaScript, or that block non-browser clients, may give an empty or wrong preview.
 - **URL spelling:** duplicates are detected on the URL as normalised by Pydantic (for example `https://python.org` and `https://python.org/` are the same), but not across other spellings such as `http://` vs `https://`, `www.` or extra query parameters.
 - **Alias vs short code at the same instant:** aliases are unique among aliases, and codes among codes (unique indexes). An alias matching another link's **short code** is checked by the app, so two requests at exactly the same moment could in theory get past that check.
 - **New tag race:** if two requests create the same **new** tag name at exactly the same moment, the second one can fail on the unique index. PostgreSQL's `INSERT ... ON CONFLICT DO NOTHING` would remove this.
 - **Visits are recorded asynchronously:** a visit lands in the Celery queue and is written by the worker a moment later, so statistics can lag a redirect (under a second when the queue is empty). If Redis is down, a queued visit is lost (the redirect still works) — the worker's queue is in Redis, which does persist to disk, so a Redis restart does not lose it.
-- **Slow redirects while Redis is down:** each Redis attempt waits up to its 2-second timeout before falling back to Postgres, so redirects still work but take a few seconds. A circuit breaker (stop trying Redis for a short while after a failure) would remove the wait.
+- **Slow redirects while Redis is down:** each Redis attempt waits up to its 2-second timeout before falling back to Postgres, so redirects still work but take a few seconds. A circuit breaker like the preview one (but in memory, since Redis is what's failing) would remove the wait.
 - **Cache and an edit at the same instant:** a visit that read the old link from Postgres just before an edit was committed can put the old version back in the cache after the edit removed it. It then lives at most `REDIRECT_CACHE_SECONDS`. The same applies if Redis is down when the edit tries to remove the key.
 - **`offset` pagination** gets slower for very deep pages. Keyset pagination (`WHERE id < last_seen_id`) would keep it constant, and the `(user_id, id)` index already supports it.
