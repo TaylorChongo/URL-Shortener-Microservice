@@ -78,6 +78,17 @@ microservice: small, one job, independently deployable, reached over the network
 | description | `<meta name="description" content="...">` |
 | favicon | `<link rel="icon" href="...">`, made absolute with `urljoin`; default `/favicon.ico` |
 | not a web address | **422** (FastAPI's `HttpUrl` check) |
+| leads inside a private network | **422** (SSRF protection, below) |
+
+**SSRF protection.** A service that visits any address could be tricked into
+visiting *our own* machines: `redis:6379`, `db:5432`, `localhost`, or a cloud
+server's secret metadata at `169.254.169.254`. Like a delivery driver who checks
+the real street address on the map, not just the name on the parcel, the service:
+
+1. looks up where the name **really** points (`resolve`) and refuses any address
+   that isn't public (`ip.is_global`);
+2. follows redirects **itself**, at most 5, checking every new address the same way;
+3. allows only `http` and `https`.
 
 **How the others find it.** Inside Docker Compose, a service name is a hostname:
 the api and worker reach it at `http://preview:8000`. That address comes from the
@@ -100,7 +111,13 @@ curl.exe -s -o NUL -w "%{http_code}`n" "http://localhost:8001/preview?url=https:
 curl.exe -s -o NUL -w "%{http_code}`n" "http://localhost:8001/preview?url=hello"
 #    -> 422
 
-# 4. The important one: the main app's container reaches it BY NAME
+# 4. SSRF: our own containers, localhost, and a public name that points to 127.0.0.1
+foreach ($u in "http://redis:6379/", "http://localhost:8000/health", "http://localtest.me/", "http://169.254.169.254/") {
+  curl.exe -s "http://localhost:8001/preview?url=$u"; ""
+}
+#    -> {"detail":"This address points inside a private network"}   (x4, status 422)
+
+# 5. The important one: the main app's container reaches it BY NAME
 docker compose exec api python -c "import httpx; print(httpx.get('http://preview:8000/preview', params={'url': 'https://github.com'}, timeout=10).json())"
 #    -> {'title': 'GitHub · ...', 'description': "Join the world's ...", 'favicon': 'https://github.githubassets.com/favicons/favicon.png'}
 ```
@@ -412,12 +429,12 @@ curl.exe -s -o NUL -w "%{http_code}`n" -X POST http://localhost:8000/api/v1/auth
 
 ```powershell
 .venv\Scripts\python -m pytest -q
-#    -> 35 passed, 5 skipped   (the skipped ones need TEST_DATABASE_URL)
+#    -> 45 passed, 5 skipped   (the skipped ones need TEST_DATABASE_URL)
 ```
 
 | File | What it proves |
 |---|---|
-| [tests/test_preview_service.py](../tests/test_preview_service.py) | reads title/description/favicon, defaults, 502 when the site fails, 422 for a non-URL |
+| [tests/test_preview_service.py](../tests/test_preview_service.py) | reads title/description/favicon, defaults, 502 when the site fails, 422 for a non-URL; SSRF: private addresses, private redirects, other schemes refused, public redirects followed, too many redirects |
 | [tests/test_preview_retries.py](../tests/test_preview_retries.py) | which failures are retried; waits of 2, 4, 8 s; gives up after 3 retries; no retry for 422; saves on success |
 | [tests/test_circuit_breaker.py](../tests/test_circuit_breaker.py) | trips at 5, one breaker per domain, success resets, half-open, Redis down = fail open, and how the task uses it |
 
@@ -445,13 +462,11 @@ about a second, with no containers, and in GitHub Actions too.
 
 ## Honest limits (what this does *not* do)
 
-- **SSRF is only half closed.** Links are checked when saved (no private IPs or
-  local names), but the preview service doesn't re-check the address a domain
-  **resolves** to, and it follows redirects. A public domain pointing (or
-  redirecting) to an internal address could make it fetch from inside the
-  network. The service holds no secrets and only returns a title, description
-  and icon, which limits the damage; the fix is to resolve the host and refuse
-  private addresses at every redirect hop.
+- **DNS rebinding, the last SSRF gap.** The service checks where a name points,
+  then httpx looks the name up again to connect. A hostile DNS server could answer
+  "public" the first time and "private" a split second later. Closing it fully
+  means connecting to the exact IP that was checked. The service holds no secrets
+  and only returns a title, description and icon, which limits the damage.
 - **Previews are fetched once**, at creation. Changing a link's URL doesn't
   fetch a new one, and a preview that gave up is not tried again later.
 - **Pages built by JavaScript**, or that block non-browser clients, can give an

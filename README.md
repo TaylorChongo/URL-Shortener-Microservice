@@ -408,8 +408,16 @@ GET http://preview:8000/preview?url=https://github.com
 | Answer | When |
 |---|---|
 | **200** | the page was read; missing fields are `null`, a missing icon defaults to `<site>/favicon.ico`, relative icon paths are made absolute |
-| **502** | the website was down, too slow (5 s), or answered with an error page |
-| **422** | `url` is not a web address |
+| **502** | the website was down, too slow (5 s), answered with an error page, or redirected more than 5 times |
+| **422** | `url` is not a web address, or it **leads inside a private network** (see below) |
+
+**SSRF protection.** A service that visits any address it is given could be tricked into visiting *our own* machines (`redis:6379`, `db:5432`, `localhost`, cloud metadata at `169.254.169.254`): that attack is called **SSRF** (server-side request forgery). Links are already checked when saved, but that check only sees the *name*. So [preview_service/main.py](preview_service/main.py) also:
+
+1. **resolves the name** and refuses it if any address it points to is not public (`ipaddress.ip_address(...).is_global`), e.g. `localtest.me` → `127.0.0.1` is refused;
+2. **follows redirects itself** (at most 5) and runs the same check on **every hop**, so a public page can't redirect it inside the network;
+3. allows only `http` and `https`, on every hop.
+
+A refused address answers **422**, so the main app never retries it.
 
 In development you can try it directly at http://localhost:8001/docs. In production its port is not published: only the api and worker reach it, inside the Docker network.
 
@@ -1238,7 +1246,7 @@ The spec asks for `PUT`. Both methods change only the fields sent, so existing c
 5 login attempts per minute per address, counting every attempt so a guessing program can't tell which one would have worked. The answer uses the same error format, with `Retry-After`.
 
 **URL checks at the edge.**
-`SafeHttpUrl` validates every long URL before anything else runs, on create and update. Blocking private and local addresses is the first defence against SSRF now that the preview service fetches pages (see [Known limitations](#known-limitations) for the part still missing).
+`SafeHttpUrl` validates every long URL before anything else runs, on create and update. Blocking private and local addresses is the first defence against SSRF; the preview service adds the second one (it checks where a name really points, and every redirect).
 
 **Short links at the root, under a versioned API.**
 `/aB3xY9` is as short as possible; the API lives under `/api/v1` so a future `v2` can sit next to it. The redirect router is registered last, and `api`, `docs`, `redoc` and `health` are reserved, so short codes never hide the app's own pages.
@@ -1290,7 +1298,7 @@ Stage 1 installs the packages into a virtual environment. Stage 2 copies only th
 - **Token checks need Redis:** if Redis is down, the blacklist can't be read, so requests that need a token answer **503** instead of letting a logged-out token through ("fail closed"). `/health` then shows `"redis": "error"`. Redis saves every change to disk (`--appendonly yes` and the `redis-data` volume), so the blacklist survives a restart or a recreated container.
 - **Rate limits and Docker's address:** locally, all requests come from Docker's network address, so all local logins share one count. If Redis is down, each worker falls back to its own in-memory count until Redis is back.
 - **Visitor IP behind Docker or a proxy:** the app sees the address of whatever is directly in front of it. In local Docker that is the Docker network gateway (e.g. `172.18.0.1`), not the real visitor. Behind a trusted reverse proxy, the real IP would be read from `X-Forwarded-For`. The rate limit uses the same address.
-- **Preview service and internal addresses (SSRF):** links are checked when saved (no private IPs or local names), but the preview service does not yet re-check the **resolved** address when it fetches a page, and it follows redirects. So a public domain that points to (or redirects to) a private address could make it fetch from inside the network. It holds no secrets and only returns a title, description and icon, which limits the damage. The fix: resolve the host, refuse private addresses, and check every redirect hop before following it.
+- **DNS rebinding (SSRF, last gap):** the preview service checks the address a name resolves to, then httpx looks the name up again to connect. A hostile DNS server answering "public" the first time and "private" a split second later could slip through. Closing this fully means connecting to the exact IP that was checked. The damage is limited: the service holds no secrets and only returns a title, description and icon.
 - **Tier changes don't touch existing links:** a user moved from premium back to free keeps their aliases and active links; the limits only apply to new actions.
 - **Location data:** the IP location file must be downloaded separately and refreshed monthly; city results are approximate, and private IPs (all local tests) are "Unknown".
 - **Previews only on create:** `title`, `description` and `favicon` are fetched once, when the link is created. Changing a link's URL later doesn't fetch a new preview, and a preview that gave up (website down for all 4 tries, or breaker open) is not tried again.
