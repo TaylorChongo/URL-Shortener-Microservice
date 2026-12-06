@@ -27,3 +27,6 @@ REFRESH_TOKEN_DAYS = config("REFRESH_TOKEN_DAYS", default=7, cast=int)
 
 # how many login and registration attempts one address may make, e.g. "5/minute"
 LOGIN_RATE_LIMIT = config("LOGIN_RATE_LIMIT", default="5/minute")
+# where the rate limiter keeps its counts: "memory://" (one process) or a Redis address (shared).
+# Docker sets redis://redis:6379/0; the default keeps tests and the laptop free of Redis.
+RATE_LIMIT_STORAGE_URL = config("RATE_LIMIT_STORAGE_URL", default="memory://")

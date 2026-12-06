@@ -12,6 +12,7 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       PREVIEW_SERVICE_URL: http://preview:8000   # "preview" = the service name below
+      RATE_LIMIT_STORAGE_URL: redis://redis:6379/0  # login/register counts shared by all workers
       WATCHFILES_FORCE_POLLING: "true"
     volumes:
       - ./app:/app/app

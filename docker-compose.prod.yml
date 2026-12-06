@@ -12,6 +12,12 @@ services:
       WEB_CONCURRENCY: 4
     restart: unless-stopped
 
+  preview:
+    command: !reset null      # use the Dockerfile's "fastapi run" instead of "fastapi dev"
+    volumes: !override []     # code stays baked into the image
+    ports: !reset []          # only the api and worker call it, inside the Docker network
+    restart: unless-stopped
+
   redis:
     ports: !reset []
     restart: unless-stopped
