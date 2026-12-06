@@ -481,6 +481,6 @@ Expect: 5 containers running: `api`, `worker`, `beat`, `redis`, `db`.
 - **Rate limiting is still per worker process** (slowapi counts in memory).
   Now that Redis is in the stack, the limiter could share its counts with
   `storage_uri="redis://..."` — noted as future polish, not required by the
-  module.
+  module. *(Done in module 9: see [module-9.md](module-9.md#6-bonus-from-module-8-rate-limits-shared-through-redis).)*
 - **Archived links are stamped, not deleted.** Deletion in bulk is a later
   step; stamping keeps it one cheap query away.
